@@ -1,0 +1,103 @@
+name: build-kernel-4.9
+
+on:
+  workflow_dispatch:
+    inputs:
+      defconfig:
+        description: "빌드할 defconfig (처음엔 FP3 원본으로 툴체인 점검, 포팅 후 T713용으로 변경)"
+        required: true
+        default: "lineageos_FP3_defconfig"
+        type: string
+      build_dtbs:
+        description: "dtb도 같이 빌드하기"
+        required: false
+        default: true
+        type: boolean
+      pack_boot:
+        description: "boot.img 리패킹 (저장소에 17boot.img + repack_kernel.py가 있을 때만)"
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+
+    steps:
+      - name: 소스 체크아웃
+        uses: actions/checkout@v4
+
+      - name: 빌드 패키지 설치
+        run: |
+          set -eux
+          sudo apt-get update
+          sudo apt-get install -y build-essential bc bison flex libssl-dev gcc-9 cpio curl bzip2 git lz4 python3
+
+      - name: GCC 4.9 툴체인 (AArch64 + ARM32)
+        run: |
+          set -eux
+          A64="https://github.com/LineageOS/android_prebuilts_gcc_linux-x86_aarch64_aarch64-linux-android-4.9"
+          A32="https://github.com/LineageOS/android_prebuilts_gcc_linux-x86_arm_arm-linux-androideabi-4.9"
+          git clone --depth 1 -b lineage-17.1 "$A64" "$HOME/tc64"
+          git clone --depth 1 -b lineage-17.1 "$A32" "$HOME/tc32"
+          "$HOME/tc64/bin/aarch64-linux-android-gcc" --version | head -1
+          "$HOME/tc32/bin/arm-linux-androideabi-gcc" --version | head -1
+
+      - name: defconfig 설정
+        env:
+          DEF: ${{ inputs.defconfig }}
+        run: |
+          set -euo pipefail
+          export ARCH=arm64
+          export CROSS_COMPILE="$HOME/tc64/bin/aarch64-linux-android-"
+          export CROSS_COMPILE_ARM32="$HOME/tc32/bin/arm-linux-androideabi-"
+          test -f "arch/arm64/configs/$DEF" || { echo "arch/arm64/configs/$DEF 파일이 없어요"; ls arch/arm64/configs | head -50; exit 1; }
+          mkdir -p out
+          make O=out HOSTCC=gcc-9 "$DEF"
+          echo "===== 커널 버전 ====="
+          make O=out HOSTCC=gcc-9 kernelversion
+
+      - name: 커널 빌드
+        env:
+          BUILD_DTBS: ${{ inputs.build_dtbs }}
+        run: |
+          set -euo pipefail
+          export ARCH=arm64
+          export CROSS_COMPILE="$HOME/tc64/bin/aarch64-linux-android-"
+          export CROSS_COMPILE_ARM32="$HOME/tc32/bin/arm-linux-androideabi-"
+          make O=out HOSTCC=gcc-9 -j"$(nproc)" Image.gz 2>&1 | tee build.log | tail -n 40
+          test -s out/arch/arm64/boot/Image.gz
+          ls -lh out/arch/arm64/boot/Image.gz
+          if [ "$BUILD_DTBS" = "true" ]; then
+            make O=out HOSTCC=gcc-9 -j"$(nproc)" dtbs 2>&1 | tee dtbs.log | tail -n 40
+          fi
+
+      - name: 결과 모으기
+        env:
+          PACK_BOOT: ${{ inputs.pack_boot }}
+        run: |
+          set -euo pipefail
+          mkdir -p dist/dtb
+          cp out/arch/arm64/boot/Image.gz dist/
+          cp out/.config dist/
+          cp build.log dist/ || true
+          cp dtbs.log dist/ || true
+          find out/arch/arm64/boot/dts -name "*.dtb" -exec cp {} dist/dtb/ \; || true
+          ls dist/dtb | wc -l
+
+          if [ "$PACK_BOOT" = "true" ]; then
+            test -s 17boot.img
+            test -f repack_kernel.py
+            python3 repack_kernel.py 17boot.img out/arch/arm64/boot/Image.gz dist/boot_built.img
+            test -s dist/boot_built.img
+          fi
+
+      - name: 빌드 결과 업로드
+        uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: kernel_4.9_build
+          path: dist/
