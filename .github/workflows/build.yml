@@ -34,7 +34,7 @@ jobs:
         run: |
           set -eux
           sudo apt-get update
-          sudo apt-get install -y build-essential bc bison flex libssl-dev gcc-9 cpio curl bzip2 git lz4 python3
+          sudo apt-get install -y build-essential bc bison flex libssl-dev gcc-9 cpio curl bzip2 git lz4 python3 device-tree-compiler
 
       - name: GCC 4.9 툴체인 (AArch64 + ARM32)
         run: |
@@ -68,11 +68,15 @@ jobs:
           export ARCH=arm64
           export CROSS_COMPILE="$HOME/tc64/bin/aarch64-linux-android-"
           export CROSS_COMPILE_ARM32="$HOME/tc32/bin/arm-linux-androideabi-"
+          # 트리에 든 dtc는 DTC_FLAGS=-@ 를 몰라서, 시스템 dtc(1.6.x)를 쓴다
+          export DTC_EXT="$(which dtc)"
+          dtc --version
           make O=out HOSTCC=gcc-9 -j"$(nproc)" Image.gz 2>&1 | tee build.log | tail -n 40
           test -s out/arch/arm64/boot/Image.gz
           ls -lh out/arch/arm64/boot/Image.gz
           if [ "$BUILD_DTBS" = "true" ]; then
-            make O=out HOSTCC=gcc-9 -j"$(nproc)" dtbs 2>&1 | tee dtbs.log | tail -n 40
+            # -k: 다른 보드 dts가 깨져도 계속 진행 (dtb 개수는 아래 단계에서 확인)
+            make -k O=out HOSTCC=gcc-9 -j"$(nproc)" dtbs 2>&1 | tee dtbs.log | tail -n 40 || true
           fi
 
       - name: 결과 모으기
