@@ -3,6 +3,9 @@
 #   sh /path/to/v6/build.sh
 set -e
 V6=$(dirname "$(readlink -f "$0")")
+# v7: early ramoops log; drop the UART earlycon (UART2 clock may be off)
+grep -q t713_ramcon arch/arm64/kernel/setup.c || git apply "$V6"/patches/0003-*.patch
+sed -i '/earlycon=/d' "$V6"/dts/*.dts
 export ARCH=arm64 CROSS_COMPILE=${CROSS_COMPILE:-aarch64-linux-gnu-}
 make O=out lineageos_FP3_defconfig
 scripts/kconfig/merge_config.sh -m -O out out/.config "$V6/config/t713-stage1.config"
