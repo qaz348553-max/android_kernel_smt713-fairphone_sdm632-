@@ -10,7 +10,7 @@ make O=out olddefconfig
 for c in ARCH_MSM8976 PINCTRL_MSM8976 SERIAL_MSM_CONSOLE PSTORE_RAM; do
 	grep -q "^CONFIG_$c=y" out/.config || { echo "CONFIG_$c missing"; exit 1; }
 done
-make O=out -j"$(nproc)" CC="${CROSS_COMPILE}gcc" Image.gz
+make O=out -j"$(nproc)" CC="${CROSS_COMPILE}gcc" KCFLAGS="-w" Image.gz
 make O=out scripts
 mkdir -p out/t713
 for f in "$V6"/dts/*.dts; do
