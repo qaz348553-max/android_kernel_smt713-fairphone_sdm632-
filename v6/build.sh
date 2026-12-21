@@ -42,6 +42,5 @@ for f in "$V6"/dts/*.dts; do
 		out/scripts/dtc/dtc -I dts -O dtb -p 1024 -o out/t713/$n.dtb -
 done
 ls -l out/arch/arm64/boot/Image.gz out/t713
-# v7: DTBs from the working stock-based test image (soc.0 / eMMC / reserved-memory fixes) + USB resets
-cp "$V6"/dtb-stock/*.dtb out/t713/
+# v8: dtb-stock is no longer copied; DTBs come from dts/ above
 ls -l out/t713
