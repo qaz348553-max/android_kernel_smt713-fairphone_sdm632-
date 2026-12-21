@@ -6,14 +6,26 @@ V6=$(dirname "$(readlink -f "$0")")
 # v7: early ramoops log; drop the UART earlycon (UART2 clock may be off)
 grep -q t713_ramcon arch/arm64/kernel/setup.c || git apply "$V6"/patches/0003-*.patch
 sed -i '/earlycon=/d' "$V6"/dts/*.dts
+# 0004: return instead of dereferencing NULL in smem_get_ddr_manufacturer_id
+F=drivers/soc/qcom/socinfo.c
+grep -A1 'Failed to read SMEM_ID_VENDOR2' $F | grep -q 'return;' ||
+	sed -i '/Failed to read SMEM_ID_VENDOR2/a\		return;' $F
+grep -A1 'Failed to read SMEM_ID_VENDOR2' $F | grep -q 'return;' ||
+	{ echo "0004 socinfo fix not applied"; exit 1; }
 export ARCH=arm64 CROSS_COMPILE=${CROSS_COMPILE:-aarch64-linux-gnu-}
 make O=out lineageos_FP3_defconfig
 scripts/kconfig/merge_config.sh -m -O out out/.config "$V6/config/t713-stage1.config"
+# camera off: msm_sensor_init_module panics with the stock DTB
+scripts/config --file out/.config -d MSMB_CAMERA -d MSM_CAMERA
 make O=out olddefconfig
 for c in ARCH_MSM8976 PINCTRL_MSM8976 SERIAL_MSM_CONSOLE PSTORE_RAM; do
 	grep -q "^CONFIG_$c=y" out/.config || { echo "CONFIG_$c missing"; exit 1; }
 done
+grep -E 'CAMERA|MSMB|SPECTRA' out/.config || true
 make O=out -j"$(nproc)" CC="${CROSS_COMPILE}gcc" KCFLAGS="-w" Image.gz
+if grep -q msm_sensor_init_module out/System.map; then
+	echo "camera sensor code is still built in"; exit 1
+fi
 make O=out scripts
 mkdir -p out/t713
 for f in "$V6"/dts/*.dts; do
