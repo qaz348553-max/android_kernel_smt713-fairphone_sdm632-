@@ -1,0 +1,21 @@
+/dts-v1/;
+#include "msm8976-min.dtsi"
+
+/ {
+	model = "Samsung GTS28VEWIFI EUR OPEN PROJECT Rev05";
+	compatible = "qcom,msm8976-mtp", "qcom,msm8976", "qcom,mtp";
+	qcom,msm-id = <0x116 0x10001>;
+	qcom,board-id = <8 5>;
+
+	aliases { serial0 = &blsp1_uart2; };
+
+	chosen {
+		bootargs = "earlycon=msm_serial_dm,0x78b0000";
+	};
+
+	/* filled in by the bootloader */
+	memory {
+		device_type = "memory";
+		reg = <0 0 0 0>;
+	};
+};

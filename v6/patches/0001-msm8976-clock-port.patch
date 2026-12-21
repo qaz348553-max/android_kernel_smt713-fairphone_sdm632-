@@ -1,0 +1,6443 @@
+diff --git a/arch/arm64/Kconfig.platforms b/arch/arm64/Kconfig.platforms
+index 0b3990b7d..e837c1e76 100644
+--- a/arch/arm64/Kconfig.platforms
++++ b/arch/arm64/Kconfig.platforms
+@@ -167,6 +167,15 @@ config ARCH_MSM8953
+ 	  This enables support for the MSM8953 chipset. If you do not
+ 	  wish to build a kernel that runs on this chipset, say 'N' here.
+ 
++config ARCH_MSM8976
++	bool "Enable Support for Qualcomm Technologies Inc. MSM8976"
++	depends on ARCH_QCOM
++	select COMMON_CLK_MSM
++	help
++	  This enables support for the MSM8976 chipset (Samsung SM-T713/T813).
++	  If you do not wish to build a kernel that runs on this chipset,
++	  say 'N' here.
++
+ config ARCH_MSM8937
+ 	bool "Enable Support for Qualcomm Technologies Inc. MSM8937"
+ 	depends on ARCH_QCOM
+diff --git a/drivers/clk/msm/Makefile b/drivers/clk/msm/Makefile
+index a7b6636c8..e76e3c705 100644
+--- a/drivers/clk/msm/Makefile
++++ b/drivers/clk/msm/Makefile
+@@ -39,3 +39,6 @@ endif
+ 
+ obj-y				+= mdss/
+ 
++
++obj-$(CONFIG_ARCH_MSM8976)	+= clock-gcc-8976.o
++obj-$(CONFIG_ARCH_MSM8976)	+= clock-cpu-8976.o
+diff --git a/drivers/clk/msm/clock-cpu-8976.c b/drivers/clk/msm/clock-cpu-8976.c
+new file mode 100644
+index 000000000..9bda23f98
+--- /dev/null
++++ b/drivers/clk/msm/clock-cpu-8976.c
+@@ -0,0 +1,1218 @@
++/*
++ * Copyright (c) 2015-2016, The Linux Foundation. All rights reserved.
++ *
++ * This program is free software; you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License version 2 and
++ * only version 2 as published by the Free Software Foundation.
++ *
++ * This program is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ * GNU General Public License for more details.
++ */
++
++#define pr_fmt(fmt) "%s: " fmt, __func__
++
++#include <linux/kernel.h>
++#include <linux/module.h>
++#include <linux/io.h>
++#include <linux/err.h>
++#include <linux/clk.h>
++#include <linux/cpu.h>
++#include <linux/mutex.h>
++#include <linux/delay.h>
++#include <linux/platform_device.h>
++#include <linux/pm_opp.h>
++#include <linux/pm_qos.h>
++#include <linux/regulator/consumer.h>
++#include <linux/of.h>
++#include <linux/of_platform.h>
++#include <linux/clk/msm-clock-generic.h>
++#include <linux/suspend.h>
++#include <linux/regulator/rpm-smd-regulator.h>
++#include <soc/qcom/clock-local2.h>
++#include <soc/qcom/clock-pll.h>
++
++#include <dt-bindings/clock/msm-clocks-8976.h>
++
++#include "clock.h"
++
++#define APCS_PLL_MODE		0x0
++#define APCS_PLL_L_VAL		0x4
++#define APCS_PLL_M_VAL		0x8
++#define APCS_PLL_N_VAL		0xC
++#define APCS_PLL_USER_CTL	0x10
++#define APCS_PLL_CONFIG_CTL	0x14
++#define APCS_PLL_STATUS		0x1C
++
++enum {
++	APCS_C0_PLL_BASE,
++	APCS_C1_PLL_BASE,
++	APCS_CCI_PLL_BASE,
++	APCS0_DBG_BASE,
++	N_BASES,
++};
++
++static void __iomem *virt_bases[N_BASES];
++static struct platform_device *cpu_clock_dev;
++
++static DEFINE_VDD_REGS_INIT(vdd_cpu_a72, 1);
++static DEFINE_VDD_REGS_INIT(vdd_cpu_a53, 1);
++static DEFINE_VDD_REGS_INIT(vdd_cpu_cci, 1);
++
++DEFINE_EXT_CLK(sys_apcsaux_clk_2, NULL);
++DEFINE_EXT_CLK(sys_apcsaux_clk_3, NULL);
++DEFINE_EXT_CLK(xo_a_clk, NULL);
++
++enum {
++	A53SS_MUX_C0,
++	A53SS_MUX_C1,
++	A53SS_MUX_CCI,
++	A53SS_MUX_NUM,
++};
++
++enum vdd_mx_pll_levels {
++	VDD_MX_OFF,
++	VDD_MX_SVS,
++	VDD_MX_NOM,
++	VDD_MX_TUR,
++	VDD_MX_NUM,
++};
++
++static int vdd_hf_levels[] = {
++	0,		RPM_REGULATOR_LEVEL_NONE,	/* VDD_PLL_OFF */
++	1800000,	RPM_REGULATOR_LEVEL_SVS,	/* VDD_PLL_SVS */
++	1800000,	RPM_REGULATOR_LEVEL_NOM,	/* VDD_PLL_NOM */
++	1800000,	RPM_REGULATOR_LEVEL_TURBO,	/* VDD_PLL_TUR */
++};
++
++static int vdd_sr_levels[] = {
++	RPM_REGULATOR_LEVEL_NONE,		/* VDD_PLL_OFF */
++	RPM_REGULATOR_LEVEL_SVS,		/* VDD_PLL_SVS */
++	RPM_REGULATOR_LEVEL_NOM,		/* VDD_PLL_NOM */
++	RPM_REGULATOR_LEVEL_TURBO,		/* VDD_PLL_TUR */
++};
++
++static DEFINE_VDD_REGULATORS(vdd_hf, VDD_MX_NUM, 2,
++				vdd_hf_levels, NULL);
++
++static DEFINE_VDD_REGULATORS(vdd_mx_sr, VDD_MX_NUM, 1,
++				vdd_sr_levels, NULL);
++
++#define VDD_MX_HF_FMAX_MAP2(l1, f1, l2, f2) \
++	.vdd_class = &vdd_hf,			\
++	.fmax = (unsigned long[VDD_MX_NUM]) {	\
++		[VDD_MX_##l1] = (f1),		\
++		[VDD_MX_##l2] = (f2),		\
++	},					\
++	.num_fmax = VDD_MX_NUM
++
++#define VDD_MX_SR_FMAX_MAP2(l1, f1, l2, f2) \
++	.vdd_class = &vdd_mx_sr,			\
++	.fmax = (unsigned long[VDD_MX_NUM]) {	\
++		[VDD_MX_##l1] = (f1),		\
++		[VDD_MX_##l2] = (f2),		\
++	},					\
++	.num_fmax = VDD_MX_NUM
++
++/* Early output of PLL */
++static struct pll_clk a72ss_hf_pll = {
++	.mode_reg = (void __iomem *)APCS_PLL_MODE,
++	.l_reg = (void __iomem *)APCS_PLL_L_VAL,
++	.m_reg = (void __iomem *)APCS_PLL_M_VAL,
++	.n_reg = (void __iomem *)APCS_PLL_N_VAL,
++	.config_reg = (void __iomem *)APCS_PLL_USER_CTL,
++	.config_ctl_reg = (void __iomem *)APCS_PLL_CONFIG_CTL,
++	.status_reg = (void __iomem *)APCS_PLL_STATUS,
++	.spm_ctrl = {
++		.offset = 0x50,
++		.event_bit = 0x4,
++	},
++	.masks = {
++		.vco_mask = BM(29, 28),
++		.pre_div_mask = BIT(12),
++		.post_div_mask = BM(9, 8),
++		.early_output_mask =  BIT(3),
++		.main_output_mask = BIT(0),
++	},
++	.vals = {
++		.config_ctl_val = 0x04E0405D,
++		.post_div_masked = BVAL(9, 8, (1)),
++		.vco_mode_masked = BVAL(21, 20, 1),
++	},
++	.base = &virt_bases[APCS_C1_PLL_BASE],
++	.max_rate = 1843200000,
++	.min_rate = 940800000,
++	.c = {
++		.parent = &xo_a_clk.c,
++		.dbg_name = "a72ss_hf_pll",
++		.ops = &clk_ops_hf_pll,
++		/* MX level of MSM is much higher than of PLL */
++		VDD_MX_HF_FMAX_MAP2(SVS, 2000000000, NOM, 2900000000UL),
++		CLK_INIT(a72ss_hf_pll.c),
++	},
++};
++
++DEFINE_FIXED_DIV_CLK(a72ss_hf_pll_main, 2, &a72ss_hf_pll.c);
++
++/* Early output of PLL */
++static struct pll_clk a53ss_sr_pll = {
++	.mode_reg = (void __iomem *)APCS_PLL_MODE,
++	.l_reg = (void __iomem *)APCS_PLL_L_VAL,
++	.m_reg = (void __iomem *)APCS_PLL_M_VAL,
++	.n_reg = (void __iomem *)APCS_PLL_N_VAL,
++	.config_reg = (void __iomem *)APCS_PLL_USER_CTL,
++	.config_ctl_reg = (void __iomem *)APCS_PLL_CONFIG_CTL,
++	.status_reg = (void __iomem *)APCS_PLL_STATUS,
++	.spm_ctrl = {
++		.offset = 0x50,
++		.event_bit = 0x4,
++	},
++	.masks = {
++		.vco_mask = BM(21, 20),
++		.pre_div_mask = BM(14, 12),
++		.post_div_mask = BM(9, 8),
++		.early_output_mask =  BIT(3),
++		.main_output_mask = BIT(0),
++	},
++	.vals = {
++		.config_ctl_val = 0x00341600,
++		.post_div_masked =  BVAL(9, 8, (1)),
++	},
++	.data = {
++		.min_freq = 652800000,
++		.max_freq = 902400000,
++		.vco_val = BVAL(21, 20, 1),
++		.config_ctl_val = 0x00141400,
++	},
++	.min_rate = 652800000,
++	.max_rate = 1478400000,
++	.base = &virt_bases[APCS_C0_PLL_BASE],
++	.c =  {
++		.parent = &xo_a_clk.c,
++		.dbg_name = "a53ss_sr_pll",
++		.ops = &clk_ops_sr_pll,
++		VDD_MX_SR_FMAX_MAP2(SVS, 1000000000, NOM, 2200000000UL),
++		CLK_INIT(a53ss_sr_pll.c),
++	},
++};
++
++DEFINE_FIXED_DIV_CLK(a53ss_sr_pll_main, 2, &a53ss_sr_pll.c);
++
++
++/* Early output of PLL */
++static struct pll_clk cci_sr_pll = {
++	.mode_reg = (void __iomem *)APCS_PLL_MODE,
++	.l_reg = (void __iomem *)APCS_PLL_L_VAL,
++	.m_reg = (void __iomem *)APCS_PLL_M_VAL,
++	.n_reg = (void __iomem *)APCS_PLL_N_VAL,
++	.config_reg = (void __iomem *)APCS_PLL_USER_CTL,
++	.config_ctl_reg = (void __iomem *)APCS_PLL_CONFIG_CTL,
++	.status_reg = (void __iomem *)APCS_PLL_STATUS,
++	.spm_ctrl = {
++		.offset = 0x40,
++		.event_bit = 0x0,
++	},
++	.masks = {
++		.vco_mask = BM(21, 20),
++		.pre_div_mask = BM(14, 12),
++		.post_div_mask = BM(9, 8),
++		.early_output_mask =  BIT(3),
++		.main_output_mask = BIT(0),
++	},
++	.vals = {
++		.config_ctl_val = 0x00141400,
++		.post_div_masked = BVAL(9, 8, (1)),
++		.vco_mode_masked = BVAL(21, 20, 1),
++	},
++	.min_rate = 556800000,
++	.max_rate = 902400000,
++	.base = &virt_bases[APCS_CCI_PLL_BASE],
++	.c = {
++		.parent = &xo_a_clk.c,
++		.dbg_name = "cci_sr_pll",
++		.ops = &clk_ops_sr_pll,
++		VDD_MX_SR_FMAX_MAP2(SVS, 1000000000, NOM, 2200000000UL),
++		CLK_INIT(cci_sr_pll.c),
++	},
++};
++
++DEFINE_FIXED_DIV_CLK(cci_sr_pll_main, 2, &cci_sr_pll.c);
++
++static const char const *mux_names[] = {"c0", "c1", "cci"};
++
++#define SAFE_NUM	2
++
++#define SRC_SAFE_FREQ(f1, f2)			  \
++	.safe_freq = f1,			\
++	.safe_freqs = (unsigned long[SAFE_NUM]) {  \
++		[0] = (f1),			  \
++		[1] = (f2),			  \
++	},					  \
++	.safe_num = SAFE_NUM
++
++static struct mux_div_clk a72ssmux = {
++	.ops = &rcg_mux_div_ops,
++	SRC_SAFE_FREQ(400000000, 800000000),
++	.data = {
++		.max_div = 32,
++		.min_div = 2,
++		.is_half_divider = true,
++	},
++	.c = {
++		.dbg_name = "a72ssmux",
++		.ops = &clk_ops_mux_div_clk,
++		CLK_INIT(a72ssmux.c),
++	},
++	.div_mask = BM(4, 0),
++	.src_mask = BM(10, 8) >> 8,
++	.src_shift = 8,
++	MUX_SRC_LIST(
++		{ &a72ss_hf_pll_main.c,  3 },
++		{ &sys_apcsaux_clk_3.c,  4 },
++		{ &sys_apcsaux_clk_2.c,  1 },
++		{ &a72ss_hf_pll.c,	 5 },
++	),
++};
++
++static struct mux_div_clk a53ssmux = {
++	.ops = &rcg_mux_div_ops,
++	SRC_SAFE_FREQ(400000000, 800000000),
++	.data = {
++		.max_div = 32,
++		.min_div = 2,
++		.is_half_divider = true,
++	},
++	.c = {
++		.dbg_name = "a53ssmux",
++		.ops = &clk_ops_mux_div_clk,
++		CLK_INIT(a53ssmux.c),
++	},
++	.div_mask = BM(4, 0),
++	.src_mask = BM(10, 8) >> 8,
++	.src_shift = 8,
++	MUX_SRC_LIST(
++		{ &a53ss_sr_pll.c,	 5 },
++		{ &a53ss_sr_pll_main.c,	 3 },
++		{ &sys_apcsaux_clk_3.c,  4 },
++		{ &sys_apcsaux_clk_2.c,  1 },
++	),
++};
++
++static struct mux_div_clk ccissmux = {
++	.ops = &rcg_mux_div_ops,
++	.safe_freq = 200000000,
++	.data = {
++		.max_div = 32,
++		.min_div = 2,
++		.is_half_divider = true,
++	},
++	.c = {
++		.dbg_name = "ccissmux",
++		.ops = &clk_ops_mux_div_clk,
++		CLK_INIT(ccissmux.c),
++	},
++	.div_mask = BM(4, 0),
++	.src_mask = BM(10, 8) >> 8,
++	.src_shift = 8,
++	MUX_SRC_LIST(
++		{ &cci_sr_pll_main.c,	 3 },
++		{ &sys_apcsaux_clk_3.c,  4 },
++		{ &cci_sr_pll.c,	 5 },
++		/* SRC - 2 is Tied off */
++	),
++};
++
++struct cpu_clk_8976 {
++	u32 cpu_reg_mask;
++	cpumask_t cpumask;
++	bool hw_low_power_ctrl;
++	struct pm_qos_request req;
++	struct clk c;
++};
++
++static void do_nothing(void *unused) { }
++#define CPU_LATENCY_NO_L2_PC_US (280)
++
++static inline struct cpu_clk_8976 *to_cpu_clk_8976(struct clk *c)
++{
++	return container_of(c, struct cpu_clk_8976, c);
++}
++
++static enum handoff cpu_clk_8976_handoff(struct clk *c)
++{
++	c->rate = clk_get_rate(c->parent);
++	return HANDOFF_DISABLED_CLK;
++}
++
++static long cpu_clk_8976_round_rate(struct clk *c, unsigned long rate)
++{
++	return clk_round_rate(c->parent, rate);
++}
++
++static int cpu_clk_8976_set_rate(struct clk *c, unsigned long rate)
++{
++	int ret = 0;
++	struct cpu_clk_8976 *cpuclk = to_cpu_clk_8976(c);
++	bool hw_low_power_ctrl = cpuclk->hw_low_power_ctrl;
++
++	/*
++	 * If hardware control of the clock tree is enabled during power
++	 * collapse, setup a PM QOS request to prevent power collapse and
++	 * wake up one of the CPUs in this clock domain, to ensure software
++	 * control while the clock rate is being switched.
++	 */
++	if (hw_low_power_ctrl) {
++		memset(&cpuclk->req, 0, sizeof(cpuclk->req));
++		cpumask_copy(&cpuclk->req.cpus_affine,
++				(const struct cpumask *)&cpuclk->cpumask);
++		cpuclk->req.type = PM_QOS_REQ_AFFINE_CORES;
++		pm_qos_add_request(&cpuclk->req, PM_QOS_CPU_DMA_LATENCY,
++				CPU_LATENCY_NO_L2_PC_US);
++		smp_call_function_any(&cpuclk->cpumask, do_nothing,
++				NULL, 1);
++	}
++
++	ret = clk_set_rate(c->parent, rate);
++
++	/* Remove PM QOS request */
++	if (hw_low_power_ctrl)
++		pm_qos_remove_request(&cpuclk->req);
++
++	return ret;
++}
++
++static struct clk_ops clk_ops_cpu = {
++	.set_rate = cpu_clk_8976_set_rate,
++	.round_rate = cpu_clk_8976_round_rate,
++	.handoff = cpu_clk_8976_handoff,
++};
++
++static struct cpu_clk_8976 a72_clk = {
++	.cpu_reg_mask = 0x103,
++	.c = {
++		.parent = &a72ssmux.c,
++		.ops = &clk_ops_cpu,
++		.vdd_class = &vdd_cpu_a72,
++		.dbg_name = "a72_clk",
++		CLK_INIT(a72_clk.c),
++	},
++};
++
++static struct cpu_clk_8976 a53_clk = {
++	.cpu_reg_mask = 0x3,
++	.c = {
++		.parent = &a53ssmux.c,
++		.ops = &clk_ops_cpu,
++		.vdd_class = &vdd_cpu_a53,
++		.dbg_name = "a53_clk",
++		CLK_INIT(a53_clk.c),
++	},
++};
++
++static struct cpu_clk_8976 cci_clk = {
++	.c = {
++		.parent = &ccissmux.c,
++		.ops = &clk_ops_cpu,
++		.vdd_class = &vdd_cpu_cci,
++		.dbg_name = "cci_clk",
++		CLK_INIT(cci_clk.c),
++	},
++};
++
++static struct measure_clk apc0_m_clk = {
++	.c = {
++		.ops = &clk_ops_empty,
++		.dbg_name = "apc0_m_clk",
++		CLK_INIT(apc0_m_clk.c),
++	},
++};
++
++static struct measure_clk apc1_m_clk = {
++	.c = {
++		.ops = &clk_ops_empty,
++		.dbg_name = "apc1_m_clk",
++		CLK_INIT(apc1_m_clk.c),
++	},
++};
++
++static struct measure_clk cci_m_clk = {
++	.c = {
++		.ops = &clk_ops_empty,
++		.dbg_name = "cci_m_clk",
++		CLK_INIT(cci_m_clk.c),
++	},
++};
++
++static struct mux_clk cpu_debug_ter_mux = {
++	.ops = &mux_reg_ops,
++	.mask = 0x3,
++	.shift = 8,
++	MUX_SRC_LIST(
++		{ &apc0_m_clk.c, 0},
++		{ &apc1_m_clk.c, 1},
++		{ &cci_m_clk.c,  2},
++	),
++	.base = &virt_bases[APCS0_DBG_BASE],
++	.c = {
++		.dbg_name = "cpu_debug_ter_mux",
++		.ops = &clk_ops_gen_mux,
++		CLK_INIT(cpu_debug_ter_mux.c),
++	},
++};
++
++static struct mux_clk cpu_debug_sec_mux = {
++	.ops = &mux_reg_ops,
++	.mask = 0x7,
++	.shift = 12,
++	MUX_SRC_LIST(
++		{ &cpu_debug_ter_mux.c, 0},
++	),
++	MUX_REC_SRC_LIST(
++		&cpu_debug_ter_mux.c,
++	),
++	.base = &virt_bases[APCS0_DBG_BASE],
++	.c = {
++		.dbg_name = "cpu_debug_sec_mux",
++		.ops = &clk_ops_gen_mux,
++		CLK_INIT(cpu_debug_sec_mux.c),
++	},
++};
++
++static struct mux_clk cpu_debug_pri_mux = {
++	.ops = &mux_reg_ops,
++	.mask = 0x3,
++	.shift = 16,
++	MUX_SRC_LIST(
++		{ &cpu_debug_sec_mux.c, 0},
++	),
++	MUX_REC_SRC_LIST(
++		&cpu_debug_sec_mux.c,
++	),
++	.base = &virt_bases[APCS0_DBG_BASE],
++	.c = {
++		.dbg_name = "cpu_debug_pri_mux",
++		.ops = &clk_ops_gen_mux,
++		CLK_INIT(cpu_debug_pri_mux.c),
++	},
++};
++
++static struct clk_lookup cpu_clocks_8976[] = {
++	/* PLL */
++	CLK_LIST(a53ss_sr_pll),
++	CLK_LIST(a53ss_sr_pll_main),
++	CLK_LIST(a72ss_hf_pll),
++	CLK_LIST(a72ss_hf_pll_main),
++	CLK_LIST(cci_sr_pll),
++	CLK_LIST(cci_sr_pll_main),
++
++	/* PLL Sources */
++	CLK_LIST(sys_apcsaux_clk_2),
++	CLK_LIST(sys_apcsaux_clk_3),
++
++	/* Muxes */
++	CLK_LIST(a53ssmux),
++	CLK_LIST(a72ssmux),
++	CLK_LIST(ccissmux),
++
++	/* CPU clocks */
++	CLK_LIST(a72_clk),
++	CLK_LIST(a53_clk),
++	CLK_LIST(cci_clk),
++
++	/* debug clocks */
++	CLK_LIST(apc0_m_clk),
++	CLK_LIST(apc1_m_clk),
++	CLK_LIST(cci_m_clk),
++	CLK_LIST(cpu_debug_pri_mux),
++};
++
++static struct mux_div_clk *cpussmux[] = { &a53ssmux, &a72ssmux, &ccissmux };
++static struct cpu_clk_8976 *cpuclk[] = { &a53_clk, &a72_clk, &cci_clk};
++
++static struct clk *logical_cpu_to_clk(int cpu)
++{
++	struct device_node *cpu_node = of_get_cpu_node(cpu, NULL);
++	u32 reg;
++
++	if (cpu_node && !of_property_read_u32(cpu_node, "reg", &reg)) {
++		if ((reg | a53_clk.cpu_reg_mask) == a53_clk.cpu_reg_mask)
++			return &a53_clk.c;
++		if ((reg | a72_clk.cpu_reg_mask) == a72_clk.cpu_reg_mask)
++			return &a72_clk.c;
++	}
++
++	return NULL;
++}
++
++static long corner_to_voltage(unsigned long corner, struct device *dev)
++{
++	struct dev_pm_opp *oppl;
++	long uv;
++
++	rcu_read_lock();
++	oppl = dev_pm_opp_find_freq_exact(dev, corner, true);
++	rcu_read_unlock();
++	if (IS_ERR_OR_NULL(oppl))
++		return -EINVAL;
++
++	rcu_read_lock();
++	uv = dev_pm_opp_get_voltage(oppl);
++	rcu_read_unlock();
++
++	return uv;
++}
++
++static int add_opp(struct clk *c, struct device *cpudev, struct device *vregdev,
++			unsigned long max_rate)
++{
++	unsigned long rate = 0;
++	int level;
++	long ret, uv, corner;
++	bool use_voltages = false;
++	struct dev_pm_opp *oppl;
++	int j = 1;
++
++	rcu_read_lock();
++
++	/* Check if the regulator driver has already populated OPP tables */
++	oppl = dev_pm_opp_find_freq_exact(vregdev, 2, true);
++
++	rcu_read_unlock();
++	if (!IS_ERR_OR_NULL(oppl))
++		use_voltages = true;
++
++	do {
++		rate = c->fmax[j++];
++		level = find_vdd_level(c, rate);
++		if (level <= 0) {
++			pr_warn("clock-cpu: no uv for %lu.\n", rate);
++			return -EINVAL;
++		}
++		uv = corner = c->vdd_class->vdd_uv[level];
++		/*
++		 * If corner to voltage mapping is available, populate the OPP
++		 * table with the voltages rather than corners.
++		 */
++		if (use_voltages) {
++			uv = corner_to_voltage(corner, vregdev);
++			if (uv < 0) {
++				pr_warn("clock-cpu: no uv for corner %lu\n",
++					 corner);
++				return uv;
++			}
++			ret = dev_pm_opp_add(cpudev, rate, uv);
++			if (ret) {
++				pr_warn("clock-cpu: couldn't add OPP for %lu\n",
++					 rate);
++				return ret;
++			}
++		} else {
++			/*
++			 * Populate both CPU and regulator devices with the
++			 * freq-to-corner OPP table to maintain backward
++			 * compatibility.
++			 */
++			ret = dev_pm_opp_add(cpudev, rate, corner);
++			if (ret) {
++				pr_warn("clock-cpu: couldn't add OPP for %lu\n",
++					rate);
++				return ret;
++			}
++			ret = dev_pm_opp_add(vregdev, rate, corner);
++			if (ret) {
++				pr_warn("clock-cpu: couldn't add OPP for %lu\n",
++					rate);
++				return ret;
++			}
++		}
++		if (rate >= max_rate)
++			break;
++	} while (1);
++
++	return 0;
++}
++
++static void print_opp_table(int a53_cpu, int a72_cpu)
++{
++	struct dev_pm_opp *oppfmax, *oppfmin;
++	unsigned long apc0_fmax = a53_clk.c.fmax[a53_clk.c.num_fmax - 1];
++	unsigned long apc1_fmax = a72_clk.c.fmax[a72_clk.c.num_fmax - 1];
++	unsigned long apc0_fmin = a53_clk.c.fmax[1];
++	unsigned long apc1_fmin = a72_clk.c.fmax[1];
++
++	rcu_read_lock();
++
++	oppfmax = dev_pm_opp_find_freq_exact(get_cpu_device(a53_cpu), apc0_fmax,
++					     true);
++	oppfmin = dev_pm_opp_find_freq_exact(get_cpu_device(a53_cpu), apc0_fmin,
++					     true);
++	/*
++	 * One time information during boot. Important to know that this looks
++	 * sane since it can eventually make its way to the scheduler.
++	 */
++	pr_info("clock_cpu: a53: OPP voltage for %lu: %ld\n", apc0_fmin,
++		dev_pm_opp_get_voltage(oppfmin));
++	pr_info("clock_cpu: a53: OPP voltage for %lu: %ld\n", apc0_fmax,
++		dev_pm_opp_get_voltage(oppfmax));
++
++	oppfmax = dev_pm_opp_find_freq_exact(get_cpu_device(a72_cpu), apc1_fmax,
++					     true);
++	oppfmin = dev_pm_opp_find_freq_exact(get_cpu_device(a72_cpu), apc1_fmin,
++					     true);
++	pr_info("clock_cpu: a72: OPP voltage for %lu: %lu\n", apc1_fmin,
++		dev_pm_opp_get_voltage(oppfmin));
++	pr_info("clock_cpu: a72: OPP voltage for %lu: %lu\n", apc1_fmax,
++		dev_pm_opp_get_voltage(oppfmax));
++
++	rcu_read_unlock();
++}
++
++static void populate_opp_table(struct platform_device *pdev)
++{
++	struct platform_device *apc0_dev, *apc1_dev;
++	struct device_node *apc0_node, *apc1_node;
++	unsigned long apc0_fmax, apc1_fmax;
++	int cpu, a53_cpu, a72_cpu;
++
++	apc0_node = of_parse_phandle(pdev->dev.of_node, "vdd_a53-supply", 0);
++	apc1_node = of_parse_phandle(pdev->dev.of_node, "vdd_a72-supply", 0);
++	if (!apc0_node) {
++		pr_err("can't find the apc0 dt node.\n");
++		return;
++	}
++	if (!apc1_node) {
++		pr_err("can't find the apc1 dt node.\n");
++		return;
++	}
++
++	apc0_dev = of_find_device_by_node(apc0_node);
++	apc1_dev = of_find_device_by_node(apc1_node);
++	if (!apc0_dev) {
++		pr_err("can't find the apc0 device node.\n");
++		return;
++	}
++	if (!apc1_dev) {
++		pr_err("can't find the apc1 device node.\n");
++		return;
++	}
++
++	apc0_fmax = a53_clk.c.fmax[a53_clk.c.num_fmax - 1];
++	apc1_fmax = a72_clk.c.fmax[a72_clk.c.num_fmax - 1];
++
++	a53_cpu = a72_cpu = 0;
++
++	for_each_possible_cpu(cpu) {
++		if (logical_cpu_to_clk(cpu) == &a53_clk.c) {
++			a53_cpu = cpu;
++			WARN(add_opp(&a53_clk.c, get_cpu_device(cpu),
++				     &apc0_dev->dev, apc0_fmax),
++				     "Failed to add OPP levels for A53\n");
++		}
++		if (logical_cpu_to_clk(cpu) == &a72_clk.c) {
++			a72_cpu = cpu;
++			WARN(add_opp(&a72_clk.c, get_cpu_device(cpu),
++				     &apc1_dev->dev, apc1_fmax),
++				     "Failed to add OPP levels for A72\n");
++		}
++	}
++
++	/* One time print during bootup */
++	pr_info("clock-cpu-8976: OPP tables populated (cpu %d and %d)\n",
++							a53_cpu, a72_cpu);
++
++	print_opp_table(a53_cpu, a72_cpu);
++}
++
++static int of_get_fmax_vdd_class(struct platform_device *pdev, struct clk *c,
++								char *prop_name)
++{
++	struct device_node *of = pdev->dev.of_node;
++	int prop_len, i;
++	struct clk_vdd_class *vdd = c->vdd_class;
++	u32 *array;
++
++	if (!of_find_property(of, prop_name, &prop_len)) {
++		dev_err(&pdev->dev, "missing %s\n", prop_name);
++		return -EINVAL;
++	}
++
++	prop_len /= sizeof(u32);
++	if (prop_len % 2) {
++		dev_err(&pdev->dev, "bad length %d\n", prop_len);
++		return -EINVAL;
++	}
++
++	prop_len /= 2;
++	vdd->level_votes = devm_kzalloc(&pdev->dev,
++				prop_len * sizeof(*vdd->level_votes),
++					GFP_KERNEL);
++	if (!vdd->level_votes)
++		return -ENOMEM;
++
++	vdd->vdd_uv = devm_kzalloc(&pdev->dev, prop_len * sizeof(int),
++					GFP_KERNEL);
++	if (!vdd->vdd_uv)
++		return -ENOMEM;
++
++	c->fmax = devm_kzalloc(&pdev->dev, prop_len * sizeof(unsigned long),
++					GFP_KERNEL);
++	if (!c->fmax)
++		return -ENOMEM;
++
++	array = devm_kzalloc(&pdev->dev,
++			prop_len * sizeof(u32) * 2, GFP_KERNEL);
++	if (!array)
++		return -ENOMEM;
++
++	of_property_read_u32_array(of, prop_name, array, prop_len * 2);
++	for (i = 0; i < prop_len; i++) {
++		c->fmax[i] = array[2 * i];
++		vdd->vdd_uv[i] = array[2 * i + 1];
++	}
++
++	devm_kfree(&pdev->dev, array);
++	vdd->num_levels = prop_len;
++	vdd->cur_level = prop_len;
++	vdd->use_max_uV = true;
++	c->num_fmax = prop_len;
++
++	return 0;
++}
++
++static void get_speed_bin(struct platform_device *pdev, int *bin,
++								int *version)
++{
++	struct resource *res;
++	void __iomem *base;
++	u32 pte_efuse;
++
++	*bin = 0;
++	*version = 0;
++
++	res = platform_get_resource_byname(pdev, IORESOURCE_MEM, "efuse");
++	if (!res) {
++		dev_info(&pdev->dev,
++			 "No speed/PVS binning available. Defaulting to 0!\n");
++		return;
++	}
++
++	base = devm_ioremap(&pdev->dev, res->start, resource_size(res));
++	if (!base) {
++		dev_warn(&pdev->dev,
++			 "Unable to read efuse data. Defaulting to 0!\n");
++		return;
++	}
++
++	pte_efuse = readl_relaxed(base);
++	devm_iounmap(&pdev->dev, base);
++
++	*bin = (pte_efuse >> 2) & 0x7;
++
++	dev_info(&pdev->dev, "Speed bin: %d PVS Version: %d\n", *bin,
++								*version);
++}
++
++static int cpu_parse_devicetree(struct platform_device *pdev)
++{
++	struct resource *res;
++	int mux_id;
++	char rcg_name[] = "xxx-mux";
++	char pll_name[] = "xxx-pll";
++	struct clk *c;
++
++	for (mux_id = 0; mux_id <= APCS_CCI_PLL_BASE; mux_id++) {
++		snprintf(pll_name, ARRAY_SIZE(pll_name), "%s-pll",
++						mux_names[mux_id]);
++		res = platform_get_resource_byname(pdev,
++					IORESOURCE_MEM, pll_name);
++		if (!res) {
++			dev_err(&pdev->dev, "missing %s\n", pll_name);
++			return -EINVAL;
++		}
++
++		virt_bases[mux_id] = devm_ioremap(&pdev->dev, res->start,
++							resource_size(res));
++		if (!virt_bases[mux_id]) {
++			dev_err(&pdev->dev, "ioremap failed for %s\n",
++								pll_name);
++			return -ENOMEM;
++		}
++	}
++
++	/* HF PLL Analog Supply */
++	vdd_hf.regulator[0] = devm_regulator_get(&pdev->dev,
++							"vdd_hf_pll");
++	if (IS_ERR(vdd_hf.regulator[0])) {
++		if (PTR_ERR(vdd_hf.regulator[0]) != -EPROBE_DEFER)
++			dev_err(&pdev->dev,
++				"Unable to get vdd_hf_pll regulator!!!\n");
++		return PTR_ERR(vdd_hf.regulator[0]);
++	}
++
++	/* HF PLL core logic */
++	vdd_hf.regulator[1] = devm_regulator_get(&pdev->dev,
++							"vdd_mx_hf");
++	if (IS_ERR(vdd_hf.regulator[1])) {
++		if (PTR_ERR(vdd_hf.regulator[1]) != -EPROBE_DEFER)
++			dev_err(&pdev->dev,
++				"Unable to get vdd_mx_hf regulator!!!\n");
++		return PTR_ERR(vdd_hf.regulator[1]);
++	}
++	vdd_hf.use_max_uV = true;
++
++	/* SR PLLs core logic */
++	vdd_mx_sr.regulator[0] = devm_regulator_get(&pdev->dev,
++							"vdd_mx_sr");
++	if (IS_ERR(vdd_mx_sr.regulator[0])) {
++		if (PTR_ERR(vdd_mx_sr.regulator[0]) != -EPROBE_DEFER)
++			dev_err(&pdev->dev,
++				"Unable to get vdd_mx_sr regulator!!!\n");
++		return PTR_ERR(vdd_mx_sr.regulator[0]);
++	}
++	vdd_mx_sr.use_max_uV = true;
++
++	vdd_cpu_a72.regulator[0] = devm_regulator_get(&pdev->dev,
++							"vdd_a72");
++	if (IS_ERR(vdd_cpu_a72.regulator[0])) {
++		if (PTR_ERR(vdd_cpu_a72.regulator[0]) != -EPROBE_DEFER)
++			dev_err(&pdev->dev,
++				"Unable to get vdd_a72 regulator!!!\n");
++		return PTR_ERR(vdd_cpu_a72.regulator[0]);
++	}
++	vdd_cpu_a72.use_max_uV = true;
++
++	vdd_cpu_a53.regulator[0] = devm_regulator_get(&pdev->dev,
++							"vdd_a53");
++	if (IS_ERR(vdd_cpu_a53.regulator[0])) {
++		if (PTR_ERR(vdd_cpu_a53.regulator[0]) != -EPROBE_DEFER)
++			dev_err(&pdev->dev,
++				"Unable to get vdd_a53 regulator!!!\n");
++		return PTR_ERR(vdd_cpu_a53.regulator[0]);
++	}
++	vdd_cpu_a53.use_max_uV = true;
++
++	vdd_cpu_cci.regulator[0] = devm_regulator_get(&pdev->dev,
++							"vdd_cci");
++	if (IS_ERR(vdd_cpu_cci.regulator[0])) {
++		if (PTR_ERR(vdd_cpu_cci.regulator[0]) != -EPROBE_DEFER)
++			dev_err(&pdev->dev,
++				"Unable to get vdd_cci regulator!!!\n");
++		return PTR_ERR(vdd_cpu_cci.regulator[0]);
++	}
++	vdd_cpu_cci.use_max_uV = true;
++
++	for (mux_id = 0; mux_id < A53SS_MUX_NUM; mux_id++) {
++		snprintf(rcg_name, ARRAY_SIZE(rcg_name), "%s-mux",
++						mux_names[mux_id]);
++		res = platform_get_resource_byname(pdev,
++					IORESOURCE_MEM, rcg_name);
++		if (!res) {
++			dev_err(&pdev->dev, "missing %s\n", rcg_name);
++			return -EINVAL;
++		}
++
++		cpussmux[mux_id]->base = devm_ioremap(&pdev->dev, res->start,
++							resource_size(res));
++		if (!cpussmux[mux_id]->base) {
++			dev_err(&pdev->dev, "ioremap failed for %s\n",
++								rcg_name);
++			return -ENOMEM;
++		}
++	}
++
++	/* Sources of the PLL */
++	c = devm_clk_get(&pdev->dev, "xo_a");
++	if (IS_ERR(c)) {
++		if (PTR_ERR(c) != -EPROBE_DEFER)
++			dev_err(&pdev->dev, "Unable to get xo (rc = %ld)!\n",
++				PTR_ERR(c));
++		return PTR_ERR(c);
++	}
++	xo_a_clk.c.parent = c;
++
++	c = devm_clk_get(&pdev->dev, "aux_clk_2");
++	if (IS_ERR(c)) {
++		if (PTR_ERR(c) != -EPROBE_DEFER)
++			dev_err(&pdev->dev, "Unable to get gpll4 (rc = %ld)!\n",
++				PTR_ERR(c));
++		return PTR_ERR(c);
++	}
++	sys_apcsaux_clk_2.c.parent = c;
++
++	c = devm_clk_get(&pdev->dev, "aux_clk_3");
++	if (IS_ERR(c)) {
++		if (PTR_ERR(c) != -EPROBE_DEFER)
++			dev_err(&pdev->dev, "Unable to get gpll0 (rc = %ld)!\n",
++				PTR_ERR(c));
++		return PTR_ERR(c);
++	}
++	sys_apcsaux_clk_3.c.parent = c;
++
++	return 0;
++}
++
++#define GLB_DIAG	0x0b11101c
++
++static int clock_cpu_probe(struct platform_device *pdev)
++{
++	int speed_bin, version, rc, cpu, mux_id;
++	char prop_name[] = "qcom,speedX-bin-vX-XXX";
++	unsigned long a72rate, a53rate, ccirate;
++
++	a53ss_sr_pll_main.c.flags = CLKFLAG_NO_RATE_CACHE;
++	a72ss_hf_pll_main.c.flags = CLKFLAG_NO_RATE_CACHE;
++	cci_sr_pll_main.c.flags = CLKFLAG_NO_RATE_CACHE;
++
++	get_speed_bin(pdev, &speed_bin, &version);
++
++	rc = cpu_parse_devicetree(pdev);
++	if (rc)
++		return rc;
++
++	for (mux_id = 0; mux_id < A53SS_MUX_NUM; mux_id++) {
++		snprintf(prop_name, ARRAY_SIZE(prop_name),
++					"qcom,speed%d-bin-v%d-%s",
++					speed_bin, version, mux_names[mux_id]);
++		rc = of_get_fmax_vdd_class(pdev, &cpuclk[mux_id]->c,
++								prop_name);
++		if (rc) {
++			/* Fall back to most conservative PVS table */
++			dev_err(&pdev->dev, "Unable to load voltage plan %s!\n",
++								prop_name);
++			snprintf(prop_name, ARRAY_SIZE(prop_name),
++				"qcom,speed0-bin-v0-%s", mux_names[mux_id]);
++			rc = of_get_fmax_vdd_class(pdev, &cpuclk[mux_id]->c,
++								prop_name);
++			if (rc) {
++				dev_err(&pdev->dev,
++					"Unable to load safe voltage plan\n");
++				return rc;
++			}
++			dev_info(&pdev->dev, "Safe voltage plan loaded.\n");
++		}
++	}
++
++	/* Debug Mux */
++	virt_bases[APCS0_DBG_BASE] = devm_ioremap(&pdev->dev, GLB_DIAG, SZ_8);
++	if (!virt_bases[APCS0_DBG_BASE]) {
++		dev_err(&pdev->dev, "Failed to ioremap GLB_DIAG registers\n");
++		return -ENOMEM;
++	}
++
++	rc = of_msm_clock_register(pdev->dev.of_node,
++				cpu_clocks_8976, ARRAY_SIZE(cpu_clocks_8976));
++	if (rc) {
++		dev_err(&pdev->dev, "msm_clock_register failed\n");
++		return rc;
++	}
++
++	rc = clock_rcgwr_init(pdev);
++	if (rc)
++		dev_err(&pdev->dev, "Failed to init RCGwR\n");
++
++	/*
++	 * We don't want the CPU clocks to be turned off at late init
++	 * if CPUFREQ or HOTPLUG configs are disabled. So, bump up the
++	 * refcount of these clocks. Any cpufreq/hotplug manager can assume
++	 * that the clocks have already been prepared and enabled by the time
++	 * they take over.
++	 */
++
++	get_online_cpus();
++
++	for_each_online_cpu(cpu) {
++		WARN(clk_prepare_enable(&cci_clk.c),
++				"Unable to Turn on CCI clock");
++		WARN(clk_prepare_enable(&cpuclk[cpu/4]->c),
++				"Unable to turn on CPU clock");
++	}
++
++	a53rate = clk_get_rate(&a53_clk.c);
++	if (!a53rate) {
++		dev_err(&pdev->dev, "Unknown a53 rate. Setting safe rate, rate %ld\n",
++						sys_apcsaux_clk_3.c.rate);
++		rc = clk_set_rate(&a53_clk.c, sys_apcsaux_clk_3.c.rate);
++		if (rc)
++			dev_err(&pdev->dev, "Can't set safe rate\n");
++	}
++
++	a72rate = clk_get_rate(&a72_clk.c);
++	if (!a72rate) {
++		dev_err(&pdev->dev, "Unknown a72 rate. Setting safe rate, rate %ld\n",
++						sys_apcsaux_clk_3.c.rate);
++		rc = clk_set_rate(&a72_clk.c, sys_apcsaux_clk_3.c.rate);
++		if (rc)
++			dev_err(&pdev->dev, "Can't set safe rate\n");
++	}
++
++	ccirate = clk_get_rate(&cci_clk.c);
++	if (!ccirate) {
++		dev_err(&pdev->dev, "Unknown cci rate. Setting safe rate, rate %ld\n",
++						sys_apcsaux_clk_3.c.rate);
++		rc = clk_set_rate(&cci_clk.c, sys_apcsaux_clk_3.c.rate);
++		if (rc)
++			dev_err(&pdev->dev, "Can't set safe rate\n");
++	}
++
++	put_online_cpus();
++
++	populate_opp_table(pdev);
++
++	rc = of_platform_populate(pdev->dev.of_node, NULL, NULL, &pdev->dev);
++	if (rc)
++		return rc;
++
++	for_each_possible_cpu(cpu) {
++		if (logical_cpu_to_clk(cpu) == &a53_clk.c)
++			cpumask_set_cpu(cpu, &a53_clk.cpumask);
++		if (logical_cpu_to_clk(cpu) == &a72_clk.c)
++			cpumask_set_cpu(cpu, &a72_clk.cpumask);
++	}
++
++	a53_clk.hw_low_power_ctrl = true;
++	a72_clk.hw_low_power_ctrl = true;
++
++	return 0;
++}
++
++static struct of_device_id clock_cpu_match_table[] = {
++	{.compatible = "qcom,cpu-clock-8976"},
++	{}
++};
++
++static struct platform_driver clock_cpu_driver = {
++	.probe = clock_cpu_probe,
++	.driver = {
++		.name = "cpu-clock-8976",
++		.of_match_table = clock_cpu_match_table,
++		.owner = THIS_MODULE,
++	},
++};
++
++static int msm_cpu_spm_probe(struct platform_device *pdev)
++{
++	struct resource *res = NULL;
++
++	res = platform_get_resource_byname(pdev, IORESOURCE_MEM, "spm_c0_base");
++	if (!res) {
++		dev_err(&pdev->dev, "Register base not defined for c0\n");
++		return -ENOMEM;
++	}
++
++	a53ss_sr_pll.spm_ctrl.spm_base = devm_ioremap(&pdev->dev, res->start,
++							resource_size(res));
++	if (!a53ss_sr_pll.spm_ctrl.spm_base) {
++		dev_err(&pdev->dev, "Failed to ioremap c0 spm registers\n");
++		return -ENOMEM;
++	}
++
++	res = platform_get_resource_byname(pdev, IORESOURCE_MEM, "spm_c1_base");
++	if (!res) {
++		dev_err(&pdev->dev, "Register base not defined for c1\n");
++		return -ENOMEM;
++	}
++
++	a72ss_hf_pll.spm_ctrl.spm_base = devm_ioremap(&pdev->dev, res->start,
++							resource_size(res));
++	if (!a72ss_hf_pll.spm_ctrl.spm_base) {
++		dev_err(&pdev->dev, "Failed to ioremap c1 spm registers\n");
++		return -ENOMEM;
++	}
++
++	res = platform_get_resource_byname(pdev, IORESOURCE_MEM,
++							"spm_cci_base");
++	if (!res) {
++		dev_err(&pdev->dev, "Register base not defined for cci\n");
++		return -ENOMEM;
++	}
++
++	cci_sr_pll.spm_ctrl.spm_base = devm_ioremap(&pdev->dev, res->start,
++							resource_size(res));
++	if (!cci_sr_pll.spm_ctrl.spm_base) {
++		dev_err(&pdev->dev, "Failed to ioremap cci spm registers\n");
++		return -ENOMEM;
++	}
++
++	dev_info(&pdev->dev, "Registered CPU SPM clocks\n");
++
++	return 0;
++}
++
++static struct of_device_id msm_clock_spm_match_table[] = {
++	{ .compatible = "qcom,cpu-spm-8976" },
++	{}
++};
++
++static struct platform_driver msm_clock_spm_driver = {
++	.probe = msm_cpu_spm_probe,
++	.driver = {
++		.name = "qcom,cpu-spm-8976",
++		.of_match_table = msm_clock_spm_match_table,
++		.owner = THIS_MODULE,
++	},
++};
++
++static int __init clock_cpu_init(void)
++{
++	int ret = 0;
++
++	ret = platform_driver_register(&clock_cpu_driver);
++	if (!ret)
++		ret = platform_driver_register(&msm_clock_spm_driver);
++	return ret;
++}
++arch_initcall(clock_cpu_init);
++
++#define APCS_ALIAS1_CMD_RCGR		0xb011050
++#define APCS_ALIAS1_CFG_OFF		0x4
++#define APCS_ALIAS1_CORE_CBCR_OFF	0x8
++#define SRC_SEL				0x4
++#define SRC_DIV				0x1
++
++static int __init cpu_clock_a72_init(void)
++{
++	void __iomem  *base;
++	int regval = 0, count;
++	struct device_node *ofnode = of_find_compatible_node(NULL, NULL,
++							"qcom,cpu-clock-8976");
++
++	if (!ofnode)
++		return 0;
++
++	base = ioremap_nocache(APCS_ALIAS1_CMD_RCGR, SZ_8);
++	regval = readl_relaxed(base);
++
++	/* Source GPLL0 and at the rate of GPLL0 */
++	regval = (SRC_SEL << 8) | SRC_DIV; /* 0x401 */
++	writel_relaxed(regval, base + APCS_ALIAS1_CFG_OFF);
++	/* Make sure src sel and src div is set before update bit */
++	mb();
++
++	/* update bit */
++	regval = readl_relaxed(base);
++	regval |= BIT(0);
++	writel_relaxed(regval, base);
++
++	/* Wait for update to take effect */
++	for (count = 500; count > 0; count--) {
++		if (!(readl_relaxed(base)) & BIT(0))
++			break;
++		udelay(1);
++	}
++	if (!(readl_relaxed(base)) & BIT(0))
++		panic("A72 RCG configuration didn't update!\n");
++
++	/* Enable the branch */
++	regval =  readl_relaxed(base + APCS_ALIAS1_CORE_CBCR_OFF);
++	regval |= BIT(0);
++	writel_relaxed(regval, base + APCS_ALIAS1_CORE_CBCR_OFF);
++	/* Branch enable should be complete */
++	mb();
++	iounmap(base);
++
++	pr_info("A72 Power clocks configured\n");
++
++	return 0;
++}
++early_initcall(cpu_clock_a72_init);
+diff --git a/drivers/clk/msm/clock-gcc-8976.c b/drivers/clk/msm/clock-gcc-8976.c
+new file mode 100644
+index 000000000..2f534221f
+--- /dev/null
++++ b/drivers/clk/msm/clock-gcc-8976.c
+@@ -0,0 +1,4028 @@
++/*
++ * Copyright (c) 2015-2016, The Linux Foundation. All rights reserved.
++ *
++ * This program is free software; you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License version 2 and
++ * only version 2 as published by the Free Software Foundation.
++ *
++ * This program is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ * GNU General Public License for more details.
++ */
++
++#include <linux/kernel.h>
++#include <linux/init.h>
++#include <linux/err.h>
++#include <linux/ctype.h>
++#include <linux/io.h>
++#include <linux/spinlock.h>
++#include <linux/clk.h>
++#include <linux/regulator/consumer.h>
++#include <linux/platform_device.h>
++#include <linux/pm_opp.h>
++#include <linux/module.h>
++#include <linux/of.h>
++#include <linux/of_platform.h>
++#include <soc/qcom/clock-local2.h>
++#include <soc/qcom/clock-pll.h>
++#include <soc/qcom/clock-voter.h>
++#include <soc/qcom/rpm-smd.h>
++#include <soc/qcom/clock-rpm.h>
++
++#include <linux/clk/msm-clock-generic.h>
++#include <linux/regulator/rpm-smd-regulator.h>
++
++#include <dt-bindings/clock/msm-clocks-8976.h>
++#include <dt-bindings/clock/msm-clocks-hwio-8976.h>
++
++#include "clock.h"
++
++enum {
++	GCC_BASE,
++	GFX_BASE,
++	MDSS_BASE,
++	N_BASES,
++};
++
++static void __iomem *virt_bases[N_BASES];
++
++#define GCC_REG_BASE(x) (void __iomem *)(virt_bases[GCC_BASE] + (x))
++
++DEFINE_CLK_RPM_SMD_BRANCH(xo_clk_src, xo_a_clk_src,
++				RPM_MISC_CLK_TYPE, XO_ID, 19200000);
++
++DEFINE_CLK_RPM_SMD(bimc_clk, bimc_a_clk, RPM_MEM_CLK_TYPE, BIMC_ID, NULL);
++DEFINE_CLK_RPM_SMD(ipa_clk, ipa_a_clk, RPM_IPA_CLK_TYPE, IPA_ID, NULL);
++DEFINE_CLK_RPM_SMD(pcnoc_clk, pcnoc_a_clk, RPM_BUS_CLK_TYPE, PCNOC_ID, NULL);
++DEFINE_CLK_RPM_SMD(snoc_clk, snoc_a_clk, RPM_BUS_CLK_TYPE, SNOC_ID, NULL);
++DEFINE_CLK_RPM_SMD(sysmmnoc_clk, sysmmnoc_a_clk, RPM_BUS_CLK_TYPE,
++							SYSMMNOC_ID, NULL);
++DEFINE_CLK_RPM_SMD_QDSS(qdss_clk, qdss_a_clk, RPM_MISC_CLK_TYPE, QDSS_ID);
++
++/* SMD_XO_BUFFER */
++DEFINE_CLK_RPM_SMD_XO_BUFFER(bb_clk1, bb_clk1_a, BB_CLK1_ID);
++DEFINE_CLK_RPM_SMD_XO_BUFFER(bb_clk2, bb_clk2_a, BB_CLK2_ID);
++DEFINE_CLK_RPM_SMD_XO_BUFFER(rf_clk2, rf_clk2_a, RF_CLK2_ID);
++DEFINE_CLK_RPM_SMD_XO_BUFFER(div_clk2, div_clk2_a, DIV_CLK2_ID);
++
++DEFINE_CLK_RPM_SMD_XO_BUFFER_PINCTRL(bb_clk1_pin, bb_clk1_a_pin, BB_CLK1_ID);
++DEFINE_CLK_RPM_SMD_XO_BUFFER_PINCTRL(bb_clk2_pin, bb_clk2_a_pin, BB_CLK2_ID);
++
++static DEFINE_CLK_VOTER(bimc_msmbus_clk, &bimc_clk.c, LONG_MAX);
++static DEFINE_CLK_VOTER(bimc_msmbus_a_clk, &bimc_a_clk.c, LONG_MAX);
++static DEFINE_CLK_VOTER(bimc_usb_a_clk, &bimc_a_clk.c, LONG_MAX);
++static DEFINE_CLK_VOTER(bimc_usb_clk, &bimc_clk.c, LONG_MAX);
++static DEFINE_CLK_VOTER(pcnoc_keepalive_a_clk, &pcnoc_a_clk.c, LONG_MAX);
++static DEFINE_CLK_VOTER(pcnoc_msmbus_clk, &pcnoc_clk.c, LONG_MAX);
++static DEFINE_CLK_VOTER(pcnoc_msmbus_a_clk, &pcnoc_a_clk.c, LONG_MAX);
++static DEFINE_CLK_VOTER(pcnoc_usb_a_clk, &pcnoc_a_clk.c, LONG_MAX);
++static DEFINE_CLK_VOTER(pcnoc_usb_clk, &pcnoc_clk.c, LONG_MAX);
++static DEFINE_CLK_VOTER(snoc_msmbus_clk, &snoc_clk.c, LONG_MAX);
++static DEFINE_CLK_VOTER(snoc_msmbus_a_clk, &snoc_a_clk.c, LONG_MAX);
++static DEFINE_CLK_VOTER(snoc_usb_a_clk, &snoc_a_clk.c, LONG_MAX);
++static DEFINE_CLK_VOTER(snoc_usb_clk, &snoc_clk.c, LONG_MAX);
++static DEFINE_CLK_VOTER(sysmmnoc_msmbus_clk,  &sysmmnoc_clk.c,  LONG_MAX);
++static DEFINE_CLK_VOTER(sysmmnoc_msmbus_a_clk,  &sysmmnoc_a_clk.c,  LONG_MAX);
++
++static DEFINE_CLK_BRANCH_VOTER(xo_lpm_clk, &xo_clk_src.c);
++static DEFINE_CLK_BRANCH_VOTER(xo_otg_clk, &xo_clk_src.c);
++static DEFINE_CLK_BRANCH_VOTER(xo_pil_lpass_clk, &xo_clk_src.c);
++static DEFINE_CLK_BRANCH_VOTER(xo_pil_mss_clk, &xo_clk_src.c);
++static DEFINE_CLK_BRANCH_VOTER(xo_pil_pronto_clk, &xo_clk_src.c);
++static DEFINE_CLK_BRANCH_VOTER(xo_wlan_clk, &xo_clk_src.c);
++
++DEFINE_CLK_DUMMY(wcnss_m_clk, 0);
++DEFINE_EXT_CLK(debug_cpu_clk, NULL);
++
++static unsigned int soft_vote_gpll0;
++
++static struct pll_vote_clk gpll0_clk_src = {
++	.en_reg = (void __iomem *)APCS_GPLL_ENA_VOTE,
++	.en_mask = BIT(0),
++	.status_reg = (void __iomem *)GPLL0_STATUS,
++	.status_mask = BIT(17),
++	.soft_vote = &soft_vote_gpll0,
++	.soft_vote_mask = PLL_SOFT_VOTE_PRIMARY,
++	.base = &virt_bases[GCC_BASE],
++	.c = {
++		.parent = &xo_clk_src.c,
++		.rate = 800000000,
++		.dbg_name = "gpll0_clk_src",
++		.ops = &clk_ops_pll_acpu_vote,
++		CLK_INIT(gpll0_clk_src.c),
++	},
++};
++
++/* Don't vote for xo if using this clock to allow xo shutdown */
++static struct pll_vote_clk gpll0_ao_clk_src = {
++	.en_reg = (void __iomem *)APCS_GPLL_ENA_VOTE,
++	.en_mask = BIT(0),
++	.status_reg = (void __iomem *)GPLL0_STATUS,
++	.status_mask = BIT(17),
++	.soft_vote = &soft_vote_gpll0,
++	.soft_vote_mask = PLL_SOFT_VOTE_ACPU,
++	.base = &virt_bases[GCC_BASE],
++	.c = {
++		.parent = &xo_a_clk_src.c,
++		.rate = 800000000,
++		.dbg_name = "gpll0_ao_clk_src",
++		.ops = &clk_ops_pll_acpu_vote,
++		CLK_INIT(gpll0_ao_clk_src.c),
++	},
++};
++
++static struct pll_vote_clk gpll2_clk_src = {
++	.en_reg = (void __iomem *)APCS_GPLL_ENA_VOTE,
++	.en_mask = BIT(2),
++	.status_reg = (void __iomem *)GPLL2_STATUS,
++	.status_mask = BIT(17),
++	.base = &virt_bases[GCC_BASE],
++	.c = {
++		.rate = 932000000,
++		.parent = &xo_clk_src.c,
++		.dbg_name = "gpll2_clk_src",
++		.ops = &clk_ops_pll_vote,
++		CLK_INIT(gpll2_clk_src.c),
++	},
++};
++
++static struct pll_vote_clk gpll3_clk_src = {
++	.en_reg = (void __iomem *)APCS_GPLL_ENA_VOTE,
++	.en_mask = BIT(4),
++	.status_reg = (void __iomem *)GPLL3_STATUS,
++	.status_mask = BIT(17),
++	.base = &virt_bases[GCC_BASE],
++	.c = {
++		.rate = 1100000000,
++		.parent = &xo_clk_src.c,
++		.dbg_name = "gpll3_clk_src",
++		.ops = &clk_ops_pll_vote,
++		CLK_INIT(gpll3_clk_src.c),
++	},
++};
++
++static struct pll_config_regs gpll3_regs = {
++	.l_reg = (void __iomem *)GPLL3_L_VAL,
++	.m_reg = (void __iomem *)GPLL3_M_VAL,
++	.n_reg = (void __iomem *)GPLL3_N_VAL,
++	.config_reg = (void __iomem *)GPLL3_USER_CTL,
++	.mode_reg = (void __iomem *)GPLL3_MODE,
++	.base = &virt_bases[GCC_BASE],
++};
++
++/* GPLL3 at 1100MHz, main output enabled. */
++static struct pll_config gpll3_config = {
++	.l = 57,
++	.m = 7,
++	.n = 24,
++	.vco_val = 0x0,
++	.vco_mask = BM(21, 20),
++	.pre_div_val = 0x0,
++	.pre_div_mask = BM(14, 12),
++	.post_div_val = 0x0,
++	.post_div_mask = BM(9, 8),
++	.mn_ena_val = BIT(24),
++	.mn_ena_mask = BIT(24),
++	.main_output_val = BIT(0),
++	.main_output_mask = BIT(0),
++	.aux_output_val = BIT(1),
++	.aux_output_mask = BIT(1),
++};
++
++static struct pll_vote_clk gpll4_clk_src = {
++	.en_reg = (void __iomem *)APCS_GPLL_ENA_VOTE,
++	.en_mask = BIT(5),
++	.status_reg = (void __iomem *)GPLL4_STATUS,
++	.status_mask = BIT(17),
++	.base = &virt_bases[GCC_BASE],
++	.c = {
++		.rate = 1200000000,
++		.parent = &xo_clk_src.c,
++		.dbg_name = "gpll4_clk_src",
++		.ops = &clk_ops_pll_vote,
++		CLK_INIT(gpll4_clk_src.c),
++	},
++};
++
++static struct pll_vote_clk gpll6_clk_src = {
++	.en_reg = (void __iomem *)APCS_GPLL_ENA_VOTE,
++	.en_mask = BIT(7),
++	.status_reg = (void __iomem *)GPLL6_STATUS,
++	.status_mask = BIT(17),
++	.base = &virt_bases[GCC_BASE],
++	.c = {
++		.rate = 1080000000,
++		.parent = &xo_clk_src.c,
++		.dbg_name = "gpll6_clk_src",
++		.ops = &clk_ops_pll_vote,
++		CLK_INIT(gpll6_clk_src.c),
++	},
++};
++
++DEFINE_EXT_CLK(gpll0_aux_clk_src, &gpll0_clk_src.c);
++DEFINE_EXT_CLK(gpll0_aux_esc_clk_src, &gpll0_clk_src.c);
++DEFINE_EXT_CLK(gpll0_out_clk_src, &gpll0_clk_src.c);
++DEFINE_EXT_CLK(gpll0_out_m_clk_src, &gpll0_clk_src.c);
++DEFINE_EXT_CLK(gpll0_out_mdp_clk_src, &gpll0_clk_src.c);
++DEFINE_EXT_CLK(gpll2_aux_clk_src, &gpll2_clk_src.c);
++DEFINE_EXT_CLK(gpll2_gfx3d_clk_src, &gpll2_clk_src.c);
++DEFINE_EXT_CLK(gpll2_out_clk_src, &gpll2_clk_src.c);
++DEFINE_EXT_CLK(gpll3_aux_clk_src, &gpll3_clk_src.c);
++DEFINE_EXT_CLK(gpll4_aux_clk_src, &gpll4_clk_src.c);
++DEFINE_EXT_CLK(gpll4_gfx3d_clk_src, &gpll4_clk_src.c);
++DEFINE_EXT_CLK(gpll4_out_clk_src, &gpll4_clk_src.c);
++DEFINE_EXT_CLK(gpll6_aux_clk_src, &gpll6_clk_src.c);
++DEFINE_EXT_CLK(gpll6_gfx3d_clk_src, &gpll6_clk_src.c);
++DEFINE_EXT_CLK(gpll6_out_clk_src, &gpll6_clk_src.c);
++DEFINE_EXT_CLK(gpll6_out_m_clk_src, &gpll6_clk_src.c);
++
++static struct clk_freq_tbl ftbl_aps_0_clk_src[] = {
++	F(  19200000,             xo,    1,    0,     0),
++	F( 300000000,      gpll4_out,    4,    0,     0),
++	F( 540000000,          gpll6,    2,    0,     0),
++	F_END
++};
++
++static struct rcg_clk aps_0_clk_src = {
++	.cmd_rcgr_reg = APS_0_CMD_RCGR,
++	.set_rate = set_rate_hid,
++	.freq_tbl = ftbl_aps_0_clk_src,
++	.current_freq = &rcg_dummy_freq,
++	.base = &virt_bases[GCC_BASE],
++	.c = {
++		.dbg_name = "aps_0_clk_src",
++		.ops = &clk_ops_rcg,
++		VDD_DIG_FMAX_MAP2(LOWER, 300000000, NOMINAL, 540000000),
++		CLK_INIT(aps_0_clk_src.c),
++	},
++};
++
++static struct clk_freq_tbl ftbl_aps_1_clk_src[] = {
++	F(  19200000,             xo,    1,    0,     0),
++	F( 300000000,      gpll4_out,    4,    0,     0),
++	F( 540000000,          gpll6,    2,    0,     0),
++	F_END
++};
++
++static struct rcg_clk aps_1_clk_src = {
++	.cmd_rcgr_reg = APS_1_CMD_RCGR,
++	.set_rate = set_rate_hid,
++	.freq_tbl = ftbl_aps_1_clk_src,
++	.current_freq = &rcg_dummy_freq,
++	.base = &virt_bases[GCC_BASE],
++	.c = {
++		.dbg_name = "aps_1_clk_src",
++		.ops = &clk_ops_rcg,
++		VDD_DIG_FMAX_MAP2(LOWER, 300000000, NOMINAL, 540000000),
++		CLK_INIT(aps_1_clk_src.c),
++	},
++};
++
++static struct clk_freq_tbl ftbl_apss_ahb_clk_src[] = {
++	F(  19200000,           xo_a,    1,    0,     0),
++	F(  50000000,          gpll0,   16,    0,     0),
++	F(  88890000,          gpll0,    9,    0,     0),
++	F( 100000000,          gpll0,    8,    0,     0),
++	F_END
++};
++
++static struct rcg_clk apss_ahb_clk_src = {
++	.cmd_rcgr_reg = APSS_AHB_CMD_RCGR,
++	.set_rate = set_rate_hid,
++	.freq_tbl = ftbl_apss_ahb_clk_src,
++	.current_freq = &rcg_dummy_freq,
++	.base = &virt_bases[GCC_BASE],
++	.c = {
++		.dbg_name = "apss_ahb_clk_src",
++		.ops = &clk_ops_rcg,
++		CLK_INIT(apss_ahb_clk_src.c),
++	},
++};
++
++static struct clk_freq_tbl ftbl_blsp_i2c_apps_clk_src[] = {
++	F(  19200000,             xo,    1,    0,     0),
++	F(  50000000,          gpll0,   16,    0,     0),
++	F_END
++};
++
++static struct rcg_clk blsp1_qup1_i2c_apps_clk_src = {
++	.cmd_rcgr_reg = BLSP1_QUP1_I2C_APPS_CMD_RCGR,
++	.set_rate = set_rate_hid,
++	.freq_tbl = ftbl_blsp_i2c_apps_clk_src,
++	.current_freq = &rcg_dummy_freq,
++	.base = &virt_bases[GCC_BASE],
++	.c = {
++		.dbg_name = "blsp1_qup1_i2c_apps_clk_src",
++		.ops = &clk_ops_rcg,
++		VDD_DIG_FMAX_MAP1(LOWER, 50000000),
++		CLK_INIT(blsp1_qup1_i2c_apps_clk_src.c),
++	},
++};
++
++static struct clk_freq_tbl ftbl_blsp_spi_apps_clk_src[] = {
++	F(    960000,             xo,   10,    1,     2),
++	F(   4800000,             xo,    4,    0,     0),
++	F(   9600000,             xo,    2,    0,     0),
++	F(  16000000,          gpll0,   10,    1,     5),
++	F(  19200000,             xo,    1,    0,     0),
++	F(  25000000,          gpll0,   16,    1,     2),
++	F(  50000000,          gpll0,   16,    0,     0),
++	F_END
++};
++
++static struct rcg_clk blsp1_qup1_spi_apps_clk_src = {
++	.cmd_rcgr_reg = BLSP1_QUP1_SPI_APPS_CMD_RCGR,
++	.set_rate = set_rate_mnd,
++	.freq_tbl = ftbl_blsp_spi_apps_clk_src,
++	.current_freq = &rcg_dummy_freq,
++	.base = &virt_bases[GCC_BASE],
++	.c = {
++		.dbg_name = "blsp1_qup1_spi_apps_clk_src",
++		.ops = &clk_ops_rcg_mnd,
++		VDD_DIG_FMAX_MAP2(LOWER, 25000000, NOMINAL, 50000000),
++		CLK_INIT(blsp1_qup1_spi_apps_clk_src.c),
++	},
++};
++
++static struct rcg_clk blsp1_qup2_i2c_apps_clk_src = {
++	.cmd_rcgr_reg = BLSP1_QUP2_I2C_APPS_CMD_RCGR,
++	.set_rate = set_rate_hid,
++	.freq_tbl = ftbl_blsp_i2c_apps_clk_src,
++	.current_freq = &rcg_dummy_freq,
++	.base = &virt_bases[GCC_BASE],
++	.c = {
++		.dbg_name = "blsp1_qup2_i2c_apps_clk_src",
++		.ops = &clk_ops_rcg,
++		VDD_DIG_FMAX_MAP1(LOWER, 50000000),
++		CLK_INIT(blsp1_qup2_i2c_apps_clk_src.c),
++	},
++};
++
++static struct rcg_clk blsp1_qup2_spi_apps_clk_src = {
++	.cmd_rcgr_reg = BLSP1_QUP2_SPI_APPS_CMD_RCGR,
++	.set_rate = set_rate_mnd,
++	.freq_tbl = ftbl_blsp_spi_apps_clk_src,
++	.current_freq = &rcg_dummy_freq,
++	.base = &virt_bases[GCC_BASE],
++	.c = {
++		.dbg_name = "blsp1_qup2_spi_apps_clk_src",
++		.ops = &clk_ops_rcg_mnd,
++		VDD_DIG_FMAX_MAP2(LOWER, 25000000, NOMINAL, 50000000),
++		CLK_INIT(blsp1_qup2_spi_apps_clk_src.c),
++	},
++};
++
++static struct rcg_clk blsp1_qup3_i2c_apps_clk_src = {
++	.cmd_rcgr_reg = BLSP1_QUP3_I2C_APPS_CMD_RCGR,
++	.set_rate = set_rate_hid,
++	.freq_tbl = ftbl_blsp_i2c_apps_clk_src,
++	.current_freq = &rcg_dummy_freq,
++	.base = &virt_bases[GCC_BASE],
++	.c = {
++		.dbg_name = "blsp1_qup3_i2c_apps_clk_src",
++		.ops = &clk_ops_rcg,
++		VDD_DIG_FMAX_MAP1(LOWER, 50000000),
++		CLK_INIT(blsp1_qup3_i2c_apps_clk_src.c),
++	},
++};
++
++static struct rcg_clk blsp1_qup3_spi_apps_clk_src = {
++	.cmd_rcgr_reg = BLSP1_QUP3_SPI_APPS_CMD_RCGR,
++	.set_rate = set_rate_mnd,
++	.freq_tbl = ftbl_blsp_spi_apps_clk_src,
++	.current_freq = &rcg_dummy_freq,
++	.base = &virt_bases[GCC_BASE],
++	.c = {
++		.dbg_name = "blsp1_qup3_spi_apps_clk_src",
++		.ops = &clk_ops_rcg_mnd,
++		VDD_DIG_FMAX_MAP2(LOWER, 25000000, NOMINAL, 50000000),
++		CLK_INIT(blsp1_qup3_spi_apps_clk_src.c),
++	},
++};
++
++static struct rcg_clk blsp1_qup4_i2c_apps_clk_src = {
++	.cmd_rcgr_reg = BLSP1_QUP4_I2C_APPS_CMD_RCGR,
++	.set_rate = set_rate_hid,
++	.freq_tbl = ftbl_blsp_i2c_apps_clk_src,
++	.current_freq = &rcg_dummy_freq,
++	.base = &virt_bases[GCC_BASE],
++	.c = {
++		.dbg_name = "blsp1_qup4_i2c_apps_clk_src",
++		.ops = &clk_ops_rcg,
++		VDD_DIG_FMAX_MAP1(LOWER, 50000000),
++		CLK_INIT(blsp1_qup4_i2c_apps_clk_src.c),
++	},
++};
++
++static struct rcg_clk blsp1_qup4_spi_apps_clk_src = {
++	.cmd_rcgr_reg = BLSP1_QUP4_SPI_APPS_CMD_RCGR,
++	.set_rate = set_rate_mnd,
++	.freq_tbl = ftbl_blsp_spi_apps_clk_src,
++	.current_freq = &rcg_dummy_freq,
++	.base = &virt_bases[GCC_BASE],
++	.c = {
++		.dbg_name = "blsp1_qup4_spi_apps_clk_src",
++		.ops = &clk_ops_rcg_mnd,
++		VDD_DIG_FMAX_MAP2(LOWER, 25000000, NOMINAL, 50000000),
++		CLK_INIT(blsp1_qup4_spi_apps_clk_src.c),
++	},
++};
++
++static struct clk_freq_tbl ftbl_blsp_uart_apps_clk_src[] = {
++	F(   3686400,          gpll0,    1,   72, 15625),
++	F(   7372800,          gpll0,    1,  144, 15625),
++	F(  14745600,          gpll0,    1,  288, 15625),
++	F(  16000000,          gpll0,   10,    1,     5),
++	F(  19200000,             xo,    1,    0,     0),
++	F(  24000000,          gpll0,    1,    3,   100),
++	F(  25000000,          gpll0,   16,    1,     2),
++	F(  32000000,          gpll0,    1,    1,    25),
++	F(  40000000,          gpll0,    1,    1,    20),
++	F(  46400000,          gpll0,    1,   29,   500),
++	F(  48000000,          gpll0,    1,    3,    50),
++	F(  51200000,          gpll0,    1,    8,   125),
++	F(  56000000,          gpll0,    1,    7,   100),
++	F(  58982400,          gpll0,    1, 1152, 15625),
++	F(  60000000,          gpll0,    1,    3,    40),
++	F(  64000000,          gpll0,    1,    2,    25),
++	F_END
++};
++
++static struct rcg_clk blsp1_uart1_apps_clk_src = {
++	.cmd_rcgr_reg = BLSP1_UART1_APPS_CMD_RCGR,
++	.set_rate = set_rate_mnd,
++	.freq_tbl = ftbl_blsp_uart_apps_clk_src,
++	.current_freq = &rcg_dummy_freq,
++	.base = &virt_bases[GCC_BASE],
++	.c = {
++		.dbg_name = "blsp1_uart1_apps_clk_src",
++		.ops = &clk_ops_rcg_mnd,
++		VDD_DIG_FMAX_MAP2(LOWER, 32000000, NOMINAL, 64000000),
++		CLK_INIT(blsp1_uart1_apps_clk_src.c),
++	},
++};
++
++static struct rcg_clk blsp1_uart2_apps_clk_src = {
++	.cmd_rcgr_reg = BLSP1_UART2_APPS_CMD_RCGR,
++	.set_rate = set_rate_mnd,
++	.freq_tbl = ftbl_blsp_uart_apps_clk_src,
++	.current_freq = &rcg_dummy_freq,
++	.base = &virt_bases[GCC_BASE],
++	.c = {
++		.dbg_name = "blsp1_uart2_apps_clk_src",
++		.ops = &clk_ops_rcg_mnd,
++		VDD_DIG_FMAX_MAP2(LOWER, 32000000, NOMINAL, 64000000),
++		CLK_INIT(blsp1_uart2_apps_clk_src.c),
++	},
++};
++
++static struct rcg_clk blsp2_qup1_i2c_apps_clk_src = {
++	.cmd_rcgr_reg = BLSP2_QUP1_I2C_APPS_CMD_RCGR,
++	.set_rate = set_rate_hid,
++	.freq_tbl = ftbl_blsp_i2c_apps_clk_src,
++	.current_freq = &rcg_dummy_freq,
++	.base = &virt_bases[GCC_BASE],
++	.c = {
++		.dbg_name = "blsp2_qup1_i2c_apps_clk_src",
++		.ops = &clk_ops_rcg,
++		VDD_DIG_FMAX_MAP1(LOWER, 50000000),
++		CLK_INIT(blsp2_qup1_i2c_apps_clk_src.c),
++	},
++};
++
++static struct rcg_clk blsp2_qup1_spi_apps_clk_src = {
++	.cmd_rcgr_reg = BLSP2_QUP1_SPI_APPS_CMD_RCGR,
++	.set_rate = set_rate_mnd,
++	.freq_tbl = ftbl_blsp_spi_apps_clk_src,
++	.current_freq = &rcg_dummy_freq,
++	.base = &virt_bases[GCC_BASE],
++	.c = {
++		.dbg_name = "blsp2_qup1_spi_apps_clk_src",
++		.ops = &clk_ops_rcg_mnd,
++		VDD_DIG_FMAX_MAP2(LOWER, 25000000, NOMINAL, 50000000),
++		CLK_INIT(blsp2_qup1_spi_apps_clk_src.c),
++	},
++};
++
++static struct rcg_clk blsp2_qup2_i2c_apps_clk_src = {
++	.cmd_rcgr_reg = BLSP2_QUP2_I2C_APPS_CMD_RCGR,
++	.set_rate = set_rate_hid,
++	.freq_tbl = ftbl_blsp_i2c_apps_clk_src,
++	.current_freq = &rcg_dummy_freq,
++	.base = &virt_bases[GCC_BASE],
++	.c = {
++		.dbg_name = "blsp2_qup2_i2c_apps_clk_src",
++		.ops = &clk_ops_rcg,
++		VDD_DIG_FMAX_MAP1(LOWER, 50000000),
++		CLK_INIT(blsp2_qup2_i2c_apps_clk_src.c),
++	},
++};
++
++static struct rcg_clk blsp2_qup2_spi_apps_clk_src = {
++	.cmd_rcgr_reg = BLSP2_QUP2_SPI_APPS_CMD_RCGR,
++	.set_rate = set_rate_mnd,
++	.freq_tbl = ftbl_blsp_spi_apps_clk_src,
++	.current_freq = &rcg_dummy_freq,
++	.base = &virt_bases[GCC_BASE],
++	.c = {
++		.dbg_name = "blsp2_qup2_spi_apps_clk_src",
++		.ops = &clk_ops_rcg_mnd,
++		VDD_DIG_FMAX_MAP2(LOWER, 25000000, NOMINAL, 50000000),
++		CLK_INIT(blsp2_qup2_spi_apps_clk_src.c),
++	},
++};
++
++static struct rcg_clk blsp2_qup3_i2c_apps_clk_src = {
++	.cmd_rcgr_reg = BLSP2_QUP3_I2C_APPS_CMD_RCGR,
++	.set_rate = set_rate_hid,
++	.freq_tbl = ftbl_blsp_i2c_apps_clk_src,
++	.current_freq = &rcg_dummy_freq,
++	.base = &virt_bases[GCC_BASE],
++	.c = {
++		.dbg_name = "blsp2_qup3_i2c_apps_clk_src",
++		.ops = &clk_ops_rcg,
++		VDD_DIG_FMAX_MAP1(LOWER, 50000000),
++		CLK_INIT(blsp2_qup3_i2c_apps_clk_src.c),
++	},
++};
++
++static struct rcg_clk blsp2_qup3_spi_apps_clk_src = {
++	.cmd_rcgr_reg = BLSP2_QUP3_SPI_APPS_CMD_RCGR,
++	.set_rate = set_rate_mnd,
++	.freq_tbl = ftbl_blsp_spi_apps_clk_src,
++	.current_freq = &rcg_dummy_freq,
++	.base = &virt_bases[GCC_BASE],
++	.c = {
++		.dbg_name = "blsp2_qup3_spi_apps_clk_src",
++		.ops = &clk_ops_rcg_mnd,
++		VDD_DIG_FMAX_MAP2(LOWER, 25000000, NOMINAL, 50000000),
++		CLK_INIT(blsp2_qup3_spi_apps_clk_src.c),
++	},
++};
++
++static struct rcg_clk blsp2_qup4_i2c_apps_clk_src = {
++	.cmd_rcgr_reg = BLSP2_QUP4_I2C_APPS_CMD_RCGR,
++	.set_rate = set_rate_hid,
++	.freq_tbl = ftbl_blsp_i2c_apps_clk_src,
++	.current_freq = &rcg_dummy_freq,
++	.base = &virt_bases[GCC_BASE],
++	.c = {
++		.dbg_name = "blsp2_qup4_i2c_apps_clk_src",
++		.ops = &clk_ops_rcg,
++		VDD_DIG_FMAX_MAP1(LOWER, 50000000),
++		CLK_INIT(blsp2_qup4_i2c_apps_clk_src.c),
++	},
++};
++
++static struct rcg_clk blsp2_qup4_spi_apps_clk_src = {
++	.cmd_rcgr_reg = BLSP2_QUP4_SPI_APPS_CMD_RCGR,
++	.set_rate = set_rate_mnd,
++	.freq_tbl = ftbl_blsp_spi_apps_clk_src,
++	.current_freq = &rcg_dummy_freq,
++	.base = &virt_bases[GCC_BASE],
++	.c = {
++		.dbg_name = "blsp2_qup4_spi_apps_clk_src",
++		.ops = &clk_ops_rcg_mnd,
++		VDD_DIG_FMAX_MAP2(LOWER, 25000000, NOMINAL, 50000000),
++		CLK_INIT(blsp2_qup4_spi_apps_clk_src.c),
++	},
++};
++
++static struct rcg_clk blsp2_uart1_apps_clk_src = {
++	.cmd_rcgr_reg = BLSP2_UART1_APPS_CMD_RCGR,
++	.set_rate = set_rate_mnd,
++	.freq_tbl = ftbl_blsp_uart_apps_clk_src,
++	.current_freq = &rcg_dummy_freq,
++	.base = &virt_bases[GCC_BASE],
++	.c = {
++		.dbg_name = "blsp2_uart1_apps_clk_src",
++		.ops = &clk_ops_rcg_mnd,
++		VDD_DIG_FMAX_MAP2(LOWER, 32000000, NOMINAL, 64000000),
++		CLK_INIT(blsp2_uart1_apps_clk_src.c),
++	},
++};
++
++static struct rcg_clk blsp2_uart2_apps_clk_src = {
++	.cmd_rcgr_reg = BLSP2_UART2_APPS_CMD_RCGR,
++	.set_rate = set_rate_mnd,
++	.freq_tbl = ftbl_blsp_uart_apps_clk_src,
++	.current_freq = &rcg_dummy_freq,
++	.base = &virt_bases[GCC_BASE],
++	.c = {
++		.dbg_name = "blsp2_uart2_apps_clk_src",
++		.ops = &clk_ops_rcg_mnd,
++		VDD_DIG_FMAX_MAP2(LOWER, 32000000, NOMINAL, 64000000),
++		CLK_INIT(blsp2_uart2_apps_clk_src.c),
++	},
++};
++
++static struct clk_freq_tbl ftbl_cci_clk_src[] = {
++	F(  19200000,             xo,    1,    0,     0),
++	F(  37500000,      gpll0_aux,    1,    3,    64),
++	F_END
++};
++
++static struct rcg_clk cci_clk_src = {
++	.cmd_rcgr_reg = CCI_CMD_RCGR,
++	.set_rate = set_rate_mnd,
++	.freq_tbl = ftbl_cci_clk_src,
++	.current_freq = &rcg_dummy_freq,
++	.base = &virt_bases[GCC_BASE],
++	.c = {
++		.dbg_name = "cci_clk_src",
++		.ops = &clk_ops_rcg_mnd,
++		VDD_DIG_FMAX_MAP2(LOWER, 19200000, NOMINAL, 37500000),
++		CLK_INIT(cci_clk_src.c),
++	},
++};
++
++static struct clk_freq_tbl ftbl_cpp_clk_src[] = {
++	F( 160000000,          gpll0,    5,    0,     0),
++	F( 240000000,      gpll4_aux,    5,    0,     0),
++	F( 320000000,          gpll0,  2.5,    0,     0),
++	F( 400000000,          gpll0,    2,    0,     0),
++	F( 480000000,      gpll4_aux,  2.5,    0,     0),
++	F_END
++};
++
++static struct rcg_clk cpp_clk_src = {
++	.cmd_rcgr_reg = CPP_CMD_RCGR,
++	.set_rate = set_rate_hid,
++	.freq_tbl = ftbl_cpp_clk_src,
++	.current_freq = &rcg_dummy_freq,
++	.base = &virt_bases[GCC_BASE],
++	.c = {
++		.dbg_name = "cpp_clk_src",
++		.ops = &clk_ops_rcg,
++		VDD_DIG_FMAX_MAP5(LOWER, 160000000, LOW, 240000000,
++		NOMINAL, 320000000, NOM_PLUS, 400000000, HIGH, 480000000),
++		CLK_INIT(cpp_clk_src.c),
++	},
++};
++
++static struct clk_freq_tbl ftbl_csi0_clk_src[] = {
++	F( 100000000,          gpll0,    8,    0,     0),
++	F( 200000000,          gpll0,    4,    0,     0),
++	F( 266670000,          gpll0,    3,    0,     0),
++	F_END
++};
++
++static struct rcg_clk csi0_clk_src = {
++	.cmd_rcgr_reg = CSI0_CMD_RCGR,
++	.set_rate = set_rate_hid,
++	.freq_tbl = ftbl_csi0_clk_src,
++	.current_freq = &rcg_dummy_freq,
++	.base = &virt_bases[GCC_BASE],
++	.c = {
++		.dbg_name = "csi0_clk_src",
++		.ops = &clk_ops_rcg,
++		VDD_DIG_FMAX_MAP3(LOWER, 100000000, LOW, 200000000,
++		NOM_PLUS, 266670000),
++		CLK_INIT(csi0_clk_src.c),
++	},
++};
++
++static struct clk_freq_tbl ftbl_csi1_clk_src[] = {
++	F( 100000000,          gpll0,    8,    0,     0),
++	F( 200000000,          gpll0,    4,    0,     0),
++	F( 266670000,          gpll0,    3,    0,     0),
++	F_END
++};
++
++static struct rcg_clk csi1_clk_src = {
++	.cmd_rcgr_reg = CSI1_CMD_RCGR,
++	.set_rate = set_rate_hid,
++	.freq_tbl = ftbl_csi1_clk_src,
++	.current_freq = &rcg_dummy_freq,
++	.base = &virt_bases[GCC_BASE],
++	.c = {
++		.dbg_name = "csi1_clk_src",
++		.ops = &clk_ops_rcg,
++		VDD_DIG_FMAX_MAP3(LOWER, 100000000, LOW, 200000000,
++		NOM_PLUS, 266670000),
++		CLK_INIT(csi1_clk_src.c),
++	},
++};
++
++static struct clk_freq_tbl ftbl_csi2_clk_src[] = {
++	F( 100000000,          gpll0,    8,    0,     0),
++	F( 200000000,          gpll0,    4,    0,     0),
++	F( 266670000,          gpll0,    3,    0,     0),
++	F_END
++};
++
++static struct rcg_clk csi2_clk_src = {
++	.cmd_rcgr_reg = CSI2_CMD_RCGR,
++	.set_rate = set_rate_hid,
++	.freq_tbl = ftbl_csi2_clk_src,
++	.current_freq = &rcg_dummy_freq,
++	.base = &virt_bases[GCC_BASE],
++	.c = {
++		.dbg_name = "csi2_clk_src",
++		.ops = &clk_ops_rcg,
++		VDD_DIG_FMAX_MAP3(LOWER, 100000000, LOW, 200000000,
++		NOM_PLUS, 266670000),
++		CLK_INIT(csi2_clk_src.c),
++	},
++};
++
++static struct clk_freq_tbl ftbl_camss_gp0_clk_src[] = {
++	F( 100000000,          gpll0,    8,    0,     0),
++	F( 200000000,          gpll0,    4,    0,     0),
++	F( 266670000,          gpll0,    3,    0,     0),
++	F_END
++};
++
++static struct rcg_clk camss_gp0_clk_src = {
++	.cmd_rcgr_reg = CAMSS_GP0_CMD_RCGR,
++	.set_rate = set_rate_mnd,
++	.freq_tbl = ftbl_camss_gp0_clk_src,
++	.current_freq = &rcg_dummy_freq,
++	.base = &virt_bases[GCC_BASE],
++	.c = {
++		.dbg_name = "camss_gp0_clk_src",
++		.ops = &clk_ops_rcg_mnd,
++		VDD_DIG_FMAX_MAP3(LOWER, 100000000, NOMINAL, 200000000,
++		HIGH, 266670000),
++		CLK_INIT(camss_gp0_clk_src.c),
++	},
++};
++
++static struct clk_freq_tbl ftbl_camss_gp1_clk_src[] = {
++	F(  24000000, 	       gpll0,	 1,    3,   100), 
++	F( 100000000,          gpll0,    8,    0,     0),
++	F( 200000000,          gpll0,    4,    0,     0),
++	F( 266670000,          gpll0,    3,    0,     0),
++	F_END
++};
++
++static struct rcg_clk camss_gp1_clk_src = {
++	.cmd_rcgr_reg = CAMSS_GP1_CMD_RCGR,
++	.set_rate = set_rate_mnd,
++	.freq_tbl = ftbl_camss_gp1_clk_src,
++	.current_freq = &rcg_dummy_freq,
++	.base = &virt_bases[GCC_BASE],
++	.c = {
++		.dbg_name = "camss_gp1_clk_src",
++		.ops = &clk_ops_rcg_mnd,
++		VDD_DIG_FMAX_MAP3(LOWER, 100000000, NOMINAL, 200000000,
++		HIGH, 266670000),
++		CLK_INIT(camss_gp1_clk_src.c),
++	},
++};
++
++static struct clk_freq_tbl ftbl_jpeg0_clk_src[] = {
++	F( 133330000,          gpll0,    6,    0,     0),
++	F( 200000000,          gpll0,    4,    0,     0),
++	F( 266666667,          gpll0,    3,    0,     0),
++	F( 300000000,      gpll4_out,    4,    0,     0),
++	F( 320000000,          gpll0,  2.5,    0,     0),
++	F_END
++};
++
++static struct rcg_clk jpeg0_clk_src = {
++	.cmd_rcgr_reg = JPEG0_CMD_RCGR,
++	.set_rate = set_rate_hid,
++	.freq_tbl = ftbl_jpeg0_clk_src,
++	.current_freq = &rcg_dummy_freq,
++	.base = &virt_bases[GCC_BASE],
++	.c = {
++		.dbg_name = "jpeg0_clk_src",
++		.ops = &clk_ops_rcg,
++		VDD_DIG_FMAX_MAP5(LOWER, 133330000, LOW, 200000000,
++		NOMINAL, 266670000, NOM_PLUS, 300000000,
++		HIGH, 320000000),
++		CLK_INIT(jpeg0_clk_src.c),
++	},
++};
++
++static struct clk_freq_tbl ftbl_mclk_clk_src[] = {
++	F(  24000000,      gpll6_out,    1,    1,    45),
++	F(  66670000,          gpll0,   12,    0,     0),
++	F_END
++};
++
++static struct rcg_clk mclk0_clk_src = {
++	.cmd_rcgr_reg = MCLK0_CMD_RCGR,
++	.set_rate = set_rate_mnd,
++	.freq_tbl = ftbl_mclk_clk_src,
++	.current_freq = &rcg_dummy_freq,
++	.base = &virt_bases[GCC_BASE],
++	.c = {
++		.dbg_name = "mclk0_clk_src",
++		.ops = &clk_ops_rcg_mnd,
++		VDD_DIG_FMAX_MAP1(LOWER, 66670000),
++		CLK_INIT(mclk0_clk_src.c),
++	},
++};
++
++static struct rcg_clk mclk1_clk_src = {
++	.cmd_rcgr_reg = MCLK1_CMD_RCGR,
++	.set_rate = set_rate_mnd,
++	.freq_tbl = ftbl_mclk_clk_src,
++	.current_freq = &rcg_dummy_freq,
++	.base = &virt_bases[GCC_BASE],
++	.c = {
++		.dbg_name = "mclk1_clk_src",
++		.ops = &clk_ops_rcg_mnd,
++		VDD_DIG_FMAX_MAP1(LOWER, 66670000),
++		CLK_INIT(mclk1_clk_src.c),
++	},
++};
++
++static struct rcg_clk mclk2_clk_src = {
++	.cmd_rcgr_reg = MCLK2_CMD_RCGR,
++	.set_rate = set_rate_mnd,
++	.freq_tbl = ftbl_mclk_clk_src,
++	.current_freq = &rcg_dummy_freq,
++	.base = &virt_bases[GCC_BASE],
++	.c = {
++		.dbg_name = "mclk2_clk_src",
++		.ops = &clk_ops_rcg_mnd,
++		VDD_DIG_FMAX_MAP1(LOWER, 66670000),
++		CLK_INIT(mclk2_clk_src.c),
++	},
++};
++
++static struct clk_freq_tbl ftbl_csi0phytimer_clk_src[] = {
++	F( 100000000,          gpll0,    8,    0,     0),
++	F( 200000000,          gpll0,    4,    0,     0),
++	F( 266670000,          gpll0,    3,    0,     0),
++	F_END
++};
++
++static struct rcg_clk csi0phytimer_clk_src = {
++	.cmd_rcgr_reg = CSI0PHYTIMER_CMD_RCGR,
++	.set_rate = set_rate_hid,
++	.freq_tbl = ftbl_csi0phytimer_clk_src,
++	.current_freq = &rcg_dummy_freq,
++	.base = &virt_bases[GCC_BASE],
++	.c = {
++		.dbg_name = "csi0phytimer_clk_src",
++		.ops = &clk_ops_rcg,
++		VDD_DIG_FMAX_MAP3(LOWER, 100000000, LOW, 200000000,
++					NOM_PLUS, 266670000),
++		CLK_INIT(csi0phytimer_clk_src.c),
++	},
++};
++
++static struct clk_freq_tbl ftbl_csi1phytimer_clk_src[] = {
++	F( 100000000,          gpll0,    8,    0,     0),
++	F( 200000000,          gpll0,    4,    0,     0),
++	F( 266670000,          gpll0,    3,    0,     0),
++	F_END
++};
++
++static struct rcg_clk csi1phytimer_clk_src = {
++	.cmd_rcgr_reg = CSI1PHYTIMER_CMD_RCGR,
++	.set_rate = set_rate_hid,
++	.freq_tbl = ftbl_csi1phytimer_clk_src,
++	.current_freq = &rcg_dummy_freq,
++	.base = &virt_bases[GCC_BASE],
++	.c = {
++		.dbg_name = "csi1phytimer_clk_src",
++		.ops = &clk_ops_rcg,
++		VDD_DIG_FMAX_MAP3(LOWER, 100000000, LOW, 200000000,
++		NOM_PLUS, 266670000),
++		CLK_INIT(csi1phytimer_clk_src.c),
++	},
++};
++
++static struct clk_freq_tbl ftbl_camss_top_ahb_clk_src[] = {
++	F(  40000000,          gpll0,   10,    1,     2),
++	F(  80000000,          gpll0,   10,    0,     0),
++	F_END
++};
++
++static struct rcg_clk camss_top_ahb_clk_src = {
++	.cmd_rcgr_reg = CAMSS_TOP_AHB_CMD_RCGR,
++	.set_rate = set_rate_mnd,
++	.freq_tbl = ftbl_camss_top_ahb_clk_src,
++	.current_freq = &rcg_dummy_freq,
++	.base = &virt_bases[GCC_BASE],
++	.c = {
++		.dbg_name = "camss_top_ahb_clk_src",
++		.ops = &clk_ops_rcg_mnd,
++		VDD_DIG_FMAX_MAP2(LOWER, 40000000, LOW, 80000000),
++		CLK_INIT(camss_top_ahb_clk_src.c),
++	},
++};
++
++static struct clk_freq_tbl ftbl_vfe0_clk_src[] = {
++	F(  50000000,          gpll0,   16,    0,     0),
++	F(  80000000,          gpll0,   10,    0,     0),
++	F( 100000000,          gpll0,    8,    0,     0),
++	F( 133333333,          gpll0,    6,    0,     0),
++	F( 160000000,          gpll0,    5,    0,     0),
++	F( 177777778,          gpll0,  4.5,    0,     0),
++	F( 200000000,          gpll0,    4,    0,     0),
++	F( 266666667,          gpll0,    3,    0,     0),
++	F( 300000000,      gpll4_out,    4,    0,     0),
++	F( 320000000,          gpll0,  2.5,    0,     0),
++	F( 400000000,          gpll0,    2,    0,     0),
++	F( 466000000,      gpll2_aux,    2,    0,     0),
++	F_END
++};
++
++static struct rcg_clk vfe0_clk_src = {
++	.cmd_rcgr_reg = VFE0_CMD_RCGR,
++	.set_rate = set_rate_hid,
++	.freq_tbl = ftbl_vfe0_clk_src,
++	.current_freq = &rcg_dummy_freq,
++	.base = &virt_bases[GCC_BASE],
++	.c = {
++		.dbg_name = "vfe0_clk_src",
++		.ops = &clk_ops_rcg,
++		VDD_DIG_FMAX_MAP5(LOWER, 160000000, LOW, 300000000,
++		NOMINAL, 320000000, NOM_PLUS, 400000000,
++		HIGH, 466000000),
++		CLK_INIT(vfe0_clk_src.c),
++	},
++};
++
++static struct clk_freq_tbl ftbl_vfe1_clk_src[] = {
++	F(  50000000,          gpll0,   16,    0,     0),
++	F(  80000000,          gpll0,   10,    0,     0),
++	F( 100000000,          gpll0,    8,    0,     0),
++	F( 133333333,          gpll0,    6,    0,     0),
++	F( 160000000,          gpll0,    5,    0,     0),
++	F( 177777778,          gpll0,  4.5,    0,     0),
++	F( 200000000,          gpll0,    4,    0,     0),
++	F( 266666667,          gpll0,    3,    0,     0),
++	F( 300000000,      gpll4_out,    4,    0,     0),
++	F( 320000000,          gpll0,  2.5,    0,     0),
++	F( 400000000,          gpll0,    2,    0,     0),
++	F( 466000000,      gpll2_aux,    2,    0,     0),
++	F_END
++};
++
++static struct rcg_clk vfe1_clk_src = {
++	.cmd_rcgr_reg = VFE1_CMD_RCGR,
++	.set_rate = set_rate_hid,
++	.freq_tbl = ftbl_vfe1_clk_src,
++	.current_freq = &rcg_dummy_freq,
++	.base = &virt_bases[GCC_BASE],
++	.c = {
++		.dbg_name = "vfe1_clk_src",
++		.ops = &clk_ops_rcg,
++		VDD_DIG_FMAX_MAP5(LOWER, 160000000, LOW, 300000000,
++		NOMINAL, 320000000, NOM_PLUS, 400000000,
++		HIGH, 466000000),
++		CLK_INIT(vfe1_clk_src.c),
++	},
++};
++
++static struct clk_freq_tbl ftbl_crypto_clk_src[] = {
++	F(  50000000,          gpll0,   16,    0,     0),
++	F(  80000000,          gpll0,   10,    0,     0),
++	F( 100000000,          gpll0,    8,    0,     0),
++	F( 160000000,          gpll0,    5,    0,     0),
++	F_END
++};
++
++static struct rcg_clk crypto_clk_src = {
++	.cmd_rcgr_reg = CRYPTO_CMD_RCGR,
++	.set_rate = set_rate_hid,
++	.freq_tbl = ftbl_crypto_clk_src,
++	.current_freq = &rcg_dummy_freq,
++	.base = &virt_bases[GCC_BASE],
++	.c = {
++		.dbg_name = "crypto_clk_src",
++		.ops = &clk_ops_rcg,
++		VDD_DIG_FMAX_MAP2(LOWER, 80000000, NOMINAL, 160000000),
++		CLK_INIT(crypto_clk_src.c),
++	},
++};
++
++static struct clk_freq_tbl ftbl_gp1_clk_src[] = {
++	F(  19200000,             xo,    1,    0,     0),
++	F_END
++};
++
++static struct rcg_clk gp1_clk_src = {
++	.cmd_rcgr_reg = GP1_CMD_RCGR,
++	.set_rate = set_rate_mnd,
++	.freq_tbl = ftbl_gp1_clk_src,
++	.current_freq = &rcg_dummy_freq,
++	.base = &virt_bases[GCC_BASE],
++	.c = {
++		.dbg_name = "gp1_clk_src",
++		.ops = &clk_ops_rcg_mnd,
++		VDD_DIG_FMAX_MAP2(LOWER, 100000000, NOMINAL, 200000000),
++		CLK_INIT(gp1_clk_src.c),
++	},
++};
++
++static struct clk_freq_tbl ftbl_gp2_clk_src[] = {
++	F(  19200000,             xo,    1,    0,     0),
++	F_END
++};
++
++static struct rcg_clk gp2_clk_src = {
++	.cmd_rcgr_reg = GP2_CMD_RCGR,
++	.set_rate = set_rate_mnd,
++	.freq_tbl = ftbl_gp2_clk_src,
++	.current_freq = &rcg_dummy_freq,
++	.base = &virt_bases[GCC_BASE],
++	.c = {
++		.dbg_name = "gp2_clk_src",
++		.ops = &clk_ops_rcg_mnd,
++		VDD_DIG_FMAX_MAP2(LOWER, 100000000, NOMINAL, 200000000),
++		CLK_INIT(gp2_clk_src.c),
++	},
++};
++
++static struct clk_freq_tbl ftbl_gp3_clk_src[] = {
++	F(  19200000,             xo,    1,    0,     0),
++	F_END
++};
++
++static struct rcg_clk gp3_clk_src = {
++	.cmd_rcgr_reg = GP3_CMD_RCGR,
++	.set_rate = set_rate_mnd,
++	.freq_tbl = ftbl_gp3_clk_src,
++	.current_freq = &rcg_dummy_freq,
++	.base = &virt_bases[GCC_BASE],
++	.c = {
++		.dbg_name = "gp3_clk_src",
++		.ops = &clk_ops_rcg_mnd,
++		VDD_DIG_FMAX_MAP2(LOWER, 100000000, NOMINAL, 200000000),
++		CLK_INIT(gp3_clk_src.c),
++	},
++};
++
++DEFINE_EXT_CLK(ext_byte0_clk_src, NULL);
++DEFINE_EXT_CLK(ext_byte1_clk_src, NULL);
++static struct clk_freq_tbl ftbl_byte0_clk_src[] = {
++	{
++		.div_src_val = BVAL(10, 8, dsi0_phypll_mm_source_val),
++		.src_clk = &ext_byte0_clk_src.c,
++		.freq_hz = 0,
++	},
++	F_END
++};
++
++static struct rcg_clk byte0_clk_src = {
++	.cmd_rcgr_reg = BYTE0_CMD_RCGR,
++	.set_rate = set_rate_hid,
++	.current_freq = ftbl_byte0_clk_src,
++	.freq_tbl = ftbl_byte0_clk_src,
++	.base = &virt_bases[MDSS_BASE],
++	.c = {
++		.dbg_name = "byte0_clk_src",
++		.ops = &clk_ops_byte_multiparent,
++		.flags = CLKFLAG_NO_RATE_CACHE,
++		VDD_DIG_FMAX_MAP3(LOWER, 125000000, LOW, 161250000,
++				NOMINAL, 187500000),
++		CLK_INIT(byte0_clk_src.c),
++	},
++};
++
++static struct clk_freq_tbl ftbl_byte1_clk_src[] = {
++	{
++		.div_src_val = BVAL(10, 8, dsi1_phypll_mm_source_val)
++				| BVAL(4, 0, 0),
++		.src_clk = &ext_byte1_clk_src.c,
++		.freq_hz = 0,
++	},
++	F_END
++};
++
++static struct clk_freq_tbl ftbl_byte1_v1_clk_src[] = {
++	{
++		.div_src_val = BVAL(10, 8, xo_source_val)
++				| BVAL(4, 0, 0),
++		.src_clk = &xo_clk_src.c,
++		.freq_hz = 0,
++	},
++	{
++		.div_src_val = BVAL(10, 8, dsi1_phypll_mm_source_val)
++				| BVAL(4, 0, 0),
++		.src_clk = &ext_byte1_clk_src.c,
++		.freq_hz = 0,
++	},
++	{
++		.div_src_val = BVAL(10, 8, dsi0_phypll_clk_mm_source_val),
++		.src_clk = &ext_byte0_clk_src.c,
++		.freq_hz = 0,
++	},
++	F_END
++};
++
++static struct rcg_clk byte1_clk_src = {
++	.cmd_rcgr_reg = BYTE1_CMD_RCGR,
++	.set_rate = set_rate_hid,
++	.current_freq = ftbl_byte1_clk_src,
++	.freq_tbl = ftbl_byte1_clk_src,
++	.base = &virt_bases[MDSS_BASE],
++	.c = {
++		.dbg_name = "byte1_clk_src",
++		.ops = &clk_ops_byte_multiparent,
++		.flags = CLKFLAG_NO_RATE_CACHE,
++		VDD_DIG_FMAX_MAP3(LOWER, 125000000, LOW, 161250000,
++				NOMINAL, 187500000),
++		CLK_INIT(byte1_clk_src.c),
++	},
++};
++
++static struct clk_freq_tbl ftbl_esc0_clk_src[] = {
++	F(  19200000,             xo,    1,    0,     0),
++	F_END
++};
++
++static struct rcg_clk esc0_clk_src = {
++	.cmd_rcgr_reg = ESC0_CMD_RCGR,
++	.set_rate = set_rate_hid,
++	.freq_tbl = ftbl_esc0_clk_src,
++	.current_freq = &rcg_dummy_freq,
++	.base = &virt_bases[GCC_BASE],
++	.c = {
++		.dbg_name = "esc0_clk_src",
++		.ops = &clk_ops_rcg,
++		VDD_DIG_FMAX_MAP1(LOWER, 19200000),
++		CLK_INIT(esc0_clk_src.c),
++	},
++};
++
++static struct clk_freq_tbl ftbl_esc1_clk_src[] = {
++	F(  19200000,             xo,    1,    0,     0),
++	F_END
++};
++
++static struct rcg_clk esc1_clk_src = {
++	.cmd_rcgr_reg = ESC1_CMD_RCGR,
++	.set_rate = set_rate_hid,
++	.freq_tbl = ftbl_esc1_clk_src,
++	.current_freq = &rcg_dummy_freq,
++	.base = &virt_bases[GCC_BASE],
++	.c = {
++		.dbg_name = "esc1_clk_src",
++		.ops = &clk_ops_rcg,
++		VDD_DIG_FMAX_MAP1(LOWER, 19200000),
++		CLK_INIT(esc1_clk_src.c),
++	},
++};
++
++static struct clk_freq_tbl ftbl_mdp_clk_src[] = {
++	F(  50000000,  gpll0_out_mdp,   16,    0,     0),
++	F(  80000000,  gpll0_out_mdp,   10,    0,     0),
++	F( 100000000,  gpll0_out_mdp,    8,    0,     0),
++	F( 145454545,  gpll0_out_mdp,  5.5,    0,     0),
++	F( 160000000,  gpll0_out_mdp,    5,    0,     0),
++	F( 177777778,  gpll0_out_mdp,  4.5,    0,     0),
++	F( 200000000,  gpll0_out_mdp,    4,    0,     0),
++	F( 270000000,      gpll6_out,    4,    0,     0),
++	F( 320000000,  gpll0_out_mdp,  2.5,    0,     0),
++	F( 360000000,      gpll6_out,    3,    0,     0),
++	F_END
++};
++
++static struct rcg_clk mdp_clk_src = {
++	.cmd_rcgr_reg = MDP_CMD_RCGR,
++	.set_rate = set_rate_hid,
++	.freq_tbl = ftbl_mdp_clk_src,
++	.current_freq = &rcg_dummy_freq,
++	.base = &virt_bases[GCC_BASE],
++	.c = {
++		.dbg_name = "mdp_clk_src",
++		.ops = &clk_ops_rcg,
++		VDD_DIG_FMAX_MAP4(LOWER, 177780000, LOW, 270000000,
++		NOMINAL, 320000000, HIGH, 360000000),
++		CLK_INIT(mdp_clk_src.c),
++	},
++};
++
++DEFINE_EXT_CLK(ext_pclk0_clk_src, NULL);
++DEFINE_EXT_CLK(ext_pclk1_clk_src, NULL);
++static struct clk_freq_tbl ftbl_pclk0_clk_src[] = {
++	{
++		.div_src_val = BVAL(10, 8, dsi0_phypll_mm_source_val)
++				| BVAL(4, 0, 0),
++		.src_clk = &ext_pclk0_clk_src.c,
++		.freq_hz = 0,
++	},
++	F_END
++};
++
++static struct rcg_clk pclk0_clk_src = {
++	.cmd_rcgr_reg = PCLK0_CMD_RCGR,
++	.set_rate = set_rate_mnd,
++	.current_freq = ftbl_pclk0_clk_src,
++	.freq_tbl = ftbl_pclk0_clk_src,
++	.base = &virt_bases[MDSS_BASE],
++	.c = {
++		.dbg_name = "pclk0_clk_src",
++		.ops = &clk_ops_pixel_multiparent,
++		.flags = CLKFLAG_NO_RATE_CACHE,
++		VDD_DIG_FMAX_MAP3(LOWER, 166670000, LOW, 215000000,
++				NOMINAL, 250000000),
++		CLK_INIT(pclk0_clk_src.c),
++	},
++};
++
++static struct clk_freq_tbl ftbl_pclk1_clk_src[] = {
++	{
++		.div_src_val = BVAL(10, 8, dsi1_phypll_mm_source_val)
++				| BVAL(4, 0, 0),
++		.src_clk = &ext_pclk1_clk_src.c,
++		.freq_hz = 0,
++	},
++	F_END
++};
++
++static struct clk_freq_tbl ftbl_pclk1_v1_clk_src[] = {
++	{
++		.div_src_val = BVAL(10, 8, xo_source_val)
++				| BVAL(4, 0, 0),
++		.src_clk = &xo_clk_src.c,
++		.freq_hz = 0,
++	},
++	{
++		.div_src_val = BVAL(10, 8, dsi1_phypll_mm_source_val)
++				| BVAL(4, 0, 0),
++		.src_clk = &ext_pclk1_clk_src.c,
++		.freq_hz = 0,
++	},
++	{
++		.div_src_val = BVAL(10, 8, dsi0_phypll_clk_mm_source_val)
++				| BVAL(4, 0, 0),
++		.src_clk = &ext_pclk0_clk_src.c,
++		.freq_hz = 0,
++	},
++	F_END
++};
++
++static struct rcg_clk pclk1_clk_src = {
++	.cmd_rcgr_reg = PCLK1_CMD_RCGR,
++	.set_rate = set_rate_mnd,
++	.current_freq = ftbl_pclk1_clk_src,
++	.freq_tbl = ftbl_pclk1_clk_src,
++	.base = &virt_bases[MDSS_BASE],
++	.c = {
++		.dbg_name = "pclk1_clk_src",
++		.ops = &clk_ops_pixel_multiparent,
++		.flags = CLKFLAG_NO_RATE_CACHE,
++		VDD_DIG_FMAX_MAP3(LOWER, 166670000, LOW, 215000000,
++				NOMINAL, 250000000),
++		CLK_INIT(pclk1_clk_src.c),
++	},
++};
++
++static struct clk_freq_tbl ftbl_vsync_clk_src[] = {
++	F(  19200000,             xo,    1,    0,     0),
++	F_END
++};
++
++static struct rcg_clk vsync_clk_src = {
++	.cmd_rcgr_reg = VSYNC_CMD_RCGR,
++	.set_rate = set_rate_hid,
++	.freq_tbl = ftbl_vsync_clk_src,
++	.current_freq = &rcg_dummy_freq,
++	.base = &virt_bases[GCC_BASE],
++	.c = {
++		.dbg_name = "vsync_clk_src",
++		.ops = &clk_ops_rcg,
++		VDD_DIG_FMAX_MAP1(LOWER, 19200000),
++		CLK_INIT(vsync_clk_src.c),
++	},
++};
++
++static struct clk_freq_tbl ftbl_gfx3d_clk_src[] = {
++	F(  19200000,             xo,    1,    0,     0),
++	F(  50000000,          gpll0,   16,    0,     0),
++	F(  80000000,          gpll0,   10,    0,     0),
++	F( 100000000,          gpll0,    8,    0,     0),
++	F( 133333333,          gpll0,    6,    0,     0),
++	F( 160000000,          gpll0,    5,    0,     0),
++	F( 200000000,          gpll0,    4,    0,     0),
++	F( 228571429,          gpll0,  3.5,    0,     0),
++	F( 240000000,    gpll6_gfx3d,  4.5,    0,     0),
++	F( 266666667,          gpll0,    3,    0,     0),
++	F( 300000000,    gpll4_gfx3d,    4,    0,     0),
++	F( 366670000,          gpll3,    3,    0,     0),
++	F( 400000000,          gpll0,    2,    0,     0),
++	F( 432000000,    gpll6_gfx3d,  2.5,    0,     0),
++	F( 480000000,    gpll4_gfx3d,  2.5,    0,     0),
++	F( 550000000,          gpll3,    2,    0,     0),
++	F( 600000000,    gpll4_gfx3d,    2,    0,     0),
++	F_END
++};
++
++static struct rcg_clk gfx3d_clk_src = {
++	.cmd_rcgr_reg = GFX3D_CMD_RCGR,
++	.set_rate = set_rate_hid,
++	.freq_tbl = ftbl_gfx3d_clk_src,
++	.current_freq = &rcg_dummy_freq,
++	.base = &virt_bases[GFX_BASE],
++	.c = {
++		.dbg_name = "gfx3d_clk_src",
++		.ops = &clk_ops_rcg,
++		.vdd_class = &vdd_gfx,
++		CLK_INIT(gfx3d_clk_src.c),
++	},
++};
++
++static struct clk_freq_tbl ftbl_pdm2_clk_src[] = {
++	F(  64000000,          gpll0, 12.5,    0,     0),
++	F_END
++};
++
++static struct rcg_clk pdm2_clk_src = {
++	.cmd_rcgr_reg = PDM2_CMD_RCGR,
++	.set_rate = set_rate_hid,
++	.freq_tbl = ftbl_pdm2_clk_src,
++	.current_freq = &rcg_dummy_freq,
++	.base = &virt_bases[GCC_BASE],
++	.c = {
++		.dbg_name = "pdm2_clk_src",
++		.ops = &clk_ops_rcg,
++		VDD_DIG_FMAX_MAP1(LOWER, 64000000),
++		CLK_INIT(pdm2_clk_src.c),
++	},
++};
++
++static struct clk_freq_tbl ftbl_rbcpr_gfx_clk_src[] = {
++	F(  19200000,             xo,    1,    0,     0),
++	F(  50000000,          gpll0,   16,    0,     0),
++	F_END
++};
++
++static struct rcg_clk rbcpr_gfx_clk_src = {
++	.cmd_rcgr_reg = RBCPR_GFX_CMD_RCGR,
++	.set_rate = set_rate_hid,
++	.freq_tbl = ftbl_rbcpr_gfx_clk_src,
++	.current_freq = &rcg_dummy_freq,
++	.base = &virt_bases[GCC_BASE],
++	.c = {
++		.dbg_name = "rbcpr_gfx_clk_src",
++		.ops = &clk_ops_rcg,
++		VDD_DIG_FMAX_MAP2(LOWER, 50000000, NOMINAL, 100000000),
++		CLK_INIT(rbcpr_gfx_clk_src.c),
++	},
++};
++
++static struct clk_freq_tbl ftbl_sdcc1_apps_clk_src[] = {
++	F(    144000,             xo,   16,    3,    25),
++	F(    400000,             xo,   12,    1,     4),
++	F(  20000000,          gpll0,   10,    1,     4),
++	F(  25000000,          gpll0,   16,    1,     2),
++	F(  50000000,          gpll0,   16,    0,     0),
++	F( 100000000,          gpll0,    8,    0,     0),
++	F( 177777778,          gpll0,  4.5,    0,     0),
++	F( 200000000,          gpll0,    4,    0,     0),
++	F( 342850000,      gpll4_out,  3.5,    0,     0),
++	F( 400000000,      gpll4_out,    3,    0,     0),
++	F_END
++};
++
++static struct clk_freq_tbl ftbl_sdcc1_v1_apps_clk_src[] = {
++	F(    144000,             xo,   16,    3,    25),
++	F(    400000,             xo,   12,    1,     4),
++	F(  20000000,          gpll0,   10,    1,     4),
++	F(  25000000,          gpll0,   16,    1,     2),
++	F(  50000000,          gpll0,   16,    0,     0),
++	F( 100000000,          gpll0,    8,    0,     0),
++	F( 177777778,          gpll0,  4.5,    0,     0),
++	F( 200000000,          gpll0,    4,    0,     0),
++	F( 186400000,      gpll2_out,    5,    0,     0),
++	F( 372800000,      gpll2_out,  2.5,    0,     0),
++	F_END
++};
++
++static struct rcg_clk sdcc1_apps_clk_src = {
++	.cmd_rcgr_reg = SDCC1_APPS_CMD_RCGR,
++	.set_rate = set_rate_mnd,
++	.freq_tbl = ftbl_sdcc1_apps_clk_src,
++	.current_freq = &rcg_dummy_freq,
++	.base = &virt_bases[GCC_BASE],
++	.c = {
++		.dbg_name = "sdcc1_apps_clk_src",
++		.ops = &clk_ops_rcg_mnd,
++		VDD_DIG_FMAX_MAP2(LOWER, 100000000, NOMINAL, 400000000),
++		CLK_INIT(sdcc1_apps_clk_src.c),
++	},
++};
++
++static struct clk_freq_tbl ftbl_sdcc1_ice_core_clk_src[] = {
++	F( 100000000,    gpll0_out_m,    8,    0,     0),
++	F( 200000000,    gpll0_out_m,    4,    0,     0),
++	F_END
++};
++
++static struct rcg_clk sdcc1_ice_core_clk_src = {
++	.cmd_rcgr_reg = SDCC1_ICE_CORE_CMD_RCGR,
++	.set_rate = set_rate_mnd,
++	.freq_tbl = ftbl_sdcc1_ice_core_clk_src,
++	.current_freq = &rcg_dummy_freq,
++	.base = &virt_bases[GCC_BASE],
++	.c = {
++		.dbg_name = "sdcc1_ice_core_clk_src",
++		.ops = &clk_ops_rcg_mnd,
++		VDD_DIG_FMAX_MAP2(LOWER, 100000000, NOMINAL, 200000000),
++		CLK_INIT(sdcc1_ice_core_clk_src.c),
++	},
++};
++
++static struct clk_freq_tbl ftbl_sdcc2_4_apps_clk_src[] = {
++	F(    144000,             xo,   16,    3,    25),
++	F(    400000,             xo,   12,    1,     4),
++	F(  20000000,          gpll0,   10,    1,     4),
++	F(  25000000,          gpll0,   16,    1,     2),
++	F(  50000000,          gpll0,   16,    0,     0),
++	F( 100000000,          gpll0,    8,    0,     0),
++	F( 177777778,          gpll0,  4.5,    0,     0),
++	F( 200000000,          gpll0,    4,    0,     0),
++	F_END
++};
++
++static struct rcg_clk sdcc2_apps_clk_src = {
++	.cmd_rcgr_reg = SDCC2_APPS_CMD_RCGR,
++	.set_rate = set_rate_mnd,
++	.freq_tbl = ftbl_sdcc2_4_apps_clk_src,
++	.current_freq = &rcg_dummy_freq,
++	.base = &virt_bases[GCC_BASE],
++	.c = {
++		.dbg_name = "sdcc2_apps_clk_src",
++		.ops = &clk_ops_rcg_mnd,
++		VDD_DIG_FMAX_MAP2(LOWER, 50000000, NOMINAL, 200000000),
++		CLK_INIT(sdcc2_apps_clk_src.c),
++	},
++};
++
++static struct rcg_clk sdcc3_apps_clk_src = {
++	.cmd_rcgr_reg = SDCC3_APPS_CMD_RCGR,
++	.set_rate = set_rate_mnd,
++	.freq_tbl = ftbl_sdcc2_4_apps_clk_src,
++	.current_freq = &rcg_dummy_freq,
++	.base = &virt_bases[GCC_BASE],
++	.c = {
++		.dbg_name = "sdcc3_apps_clk_src",
++		.ops = &clk_ops_rcg_mnd,
++		VDD_DIG_FMAX_MAP2(LOWER, 50000000, NOMINAL, 200000000),
++		CLK_INIT(sdcc3_apps_clk_src.c),
++	},
++};
++
++static struct clk_freq_tbl ftbl_usb_fs_ic_clk_src[] = {
++	F(  60000000,          gpll6,    6,    1,     3),
++	F_END
++};
++
++static struct rcg_clk usb_fs_ic_clk_src = {
++	.cmd_rcgr_reg = USB_FS_IC_CMD_RCGR,
++	.set_rate = set_rate_mnd,
++	.freq_tbl = ftbl_usb_fs_ic_clk_src,
++	.current_freq = &rcg_dummy_freq,
++	.base = &virt_bases[GCC_BASE],
++	.c = {
++		.dbg_name = "usb_fs_ic_clk_src",
++		.ops = &clk_ops_rcg_mnd,
++		VDD_DIG_FMAX_MAP1(LOWER, 60000000),
++		CLK_INIT(usb_fs_ic_clk_src.c),
++	},
++};
++
++static struct clk_freq_tbl ftbl_usb_fs_system_clk_src[] = {
++	F(  64000000,      gpll0_out, 12.5,    0,     0),
++	F_END
++};
++
++static struct rcg_clk usb_fs_system_clk_src = {
++	.cmd_rcgr_reg = USB_FS_SYSTEM_CMD_RCGR,
++	.set_rate = set_rate_mnd,
++	.freq_tbl = ftbl_usb_fs_system_clk_src,
++	.current_freq = &rcg_dummy_freq,
++	.base = &virt_bases[GCC_BASE],
++	.c = {
++		.dbg_name = "usb_fs_system_clk_src",
++		.ops = &clk_ops_rcg_mnd,
++		VDD_DIG_FMAX_MAP1(LOWER, 64000000),
++		CLK_INIT(usb_fs_system_clk_src.c),
++	},
++};
++
++static struct clk_freq_tbl ftbl_usb_hs_system_clk_src[] = {
++	F(  57140000,          gpll0,   14,    0,     0),
++	F( 100000000,          gpll0,    8,    0,     0),
++	F( 133330000,          gpll0,    6,    0,     0),
++	F( 177780000,          gpll0,  4.5,    0,     0),
++	F_END
++};
++
++static struct rcg_clk usb_hs_system_clk_src = {
++	.cmd_rcgr_reg = USB_HS_SYSTEM_CMD_RCGR,
++	.set_rate = set_rate_hid,
++	.freq_tbl = ftbl_usb_hs_system_clk_src,
++	.current_freq = &rcg_dummy_freq,
++	.base = &virt_bases[GCC_BASE],
++	.c = {
++		.dbg_name = "usb_hs_system_clk_src",
++		.ops = &clk_ops_rcg,
++		VDD_DIG_FMAX_MAP3(LOWER, 57140000, NOMINAL, 133330000,
++		HIGH, 177780000),
++		CLK_INIT(usb_hs_system_clk_src.c),
++	},
++};
++
++static struct clk_freq_tbl ftbl_vcodec0_clk_src[] = {
++	F(  72727200,          gpll0,   11,    0,     0),
++	F(  80000000,          gpll0,   10,    0,     0),
++	F( 100000000,          gpll0,    8,    0,     0),
++	F( 133333333,          gpll0,    6,    0,     0),
++	F( 228570000,          gpll0,  3.5,    0,     0),
++	F( 310667000,      gpll2_aux,    3,    0,     0),
++	F( 360000000,      gpll6_aux,    3,    0,     0),
++	F( 400000000,          gpll0,    2,    0,     0),
++	F( 466000000,      gpll2_aux,    2,    0,     0),
++	F_END
++};
++
++static struct rcg_clk vcodec0_clk_src = {
++	.cmd_rcgr_reg = VCODEC0_CMD_RCGR,
++	.set_rate = set_rate_mnd,
++	.freq_tbl = ftbl_vcodec0_clk_src,
++	.current_freq = &rcg_dummy_freq,
++	.base = &virt_bases[GCC_BASE],
++	.c = {
++		.dbg_name = "vcodec0_clk_src",
++		.ops = &clk_ops_rcg_mnd,
++		VDD_DIG_FMAX_MAP5(LOWER, 228570000, LOW, 310667000,
++		NOMINAL, 360000000, NOM_PLUS, 400000000,
++		HIGH, 466000000),
++		CLK_INIT(vcodec0_clk_src.c),
++	},
++};
++static struct branch_clk gcc_aps_0_clk = {
++	.cbcr_reg = APS_0_CBCR,
++	.has_sibling = 0,
++	.base = &virt_bases[GCC_BASE],
++	.c = {
++		.dbg_name = "gcc_aps_0_clk",
++		.parent = &aps_0_clk_src.c,
++		.ops = &clk_ops_branch,
++		CLK_INIT(gcc_aps_0_clk.c),
++	},
++};
++
++static struct branch_clk gcc_aps_1_clk = {
++	.cbcr_reg = APS_1_CBCR,
++	.has_sibling = 0,
++	.base = &virt_bases[GCC_BASE],
++	.c = {
++		.dbg_name = "gcc_aps_1_clk",
++		.parent = &aps_1_clk_src.c,
++		.ops = &clk_ops_branch,
++		CLK_INIT(gcc_aps_1_clk.c),
++	},
++};
++
++static struct branch_clk gcc_blsp1_qup1_i2c_apps_clk = {
++	.cbcr_reg = BLSP1_QUP1_I2C_APPS_CBCR,
++	.has_sibling = 0,
++	.base = &virt_bases[GCC_BASE],
++	.c = {
++		.dbg_name = "gcc_blsp1_qup1_i2c_apps_clk",
++		.parent = &blsp1_qup1_i2c_apps_clk_src.c,
++		.ops = &clk_ops_branch,
++		CLK_INIT(gcc_blsp1_qup1_i2c_apps_clk.c),
++	},
++};
++
++static struct branch_clk gcc_blsp1_qup1_spi_apps_clk = {
++	.cbcr_reg = BLSP1_QUP1_SPI_APPS_CBCR,
++	.has_sibling = 0,
++	.base = &virt_bases[GCC_BASE],
++	.c = {
++		.dbg_name = "gcc_blsp1_qup1_spi_apps_clk",
++		.parent = &blsp1_qup1_spi_apps_clk_src.c,
++		.ops = &clk_ops_branch,
++		CLK_INIT(gcc_blsp1_qup1_spi_apps_clk.c),
++	},
++};
++
++static struct branch_clk gcc_blsp1_qup2_i2c_apps_clk = {
++	.cbcr_reg = BLSP1_QUP2_I2C_APPS_CBCR,
++	.has_sibling = 0,
++	.base = &virt_bases[GCC_BASE],
++	.c = {
++		.dbg_name = "gcc_blsp1_qup2_i2c_apps_clk",
++		.parent = &blsp1_qup2_i2c_apps_clk_src.c,
++		.ops = &clk_ops_branch,
++		CLK_INIT(gcc_blsp1_qup2_i2c_apps_clk.c),
++	},
++};
++
++static struct branch_clk gcc_blsp1_qup2_spi_apps_clk = {
++	.cbcr_reg = BLSP1_QUP2_SPI_APPS_CBCR,
++	.has_sibling = 0,
++	.base = &virt_bases[GCC_BASE],
++	.c = {
++		.dbg_name = "gcc_blsp1_qup2_spi_apps_clk",
++		.parent = &blsp1_qup2_spi_apps_clk_src.c,
++		.ops = &clk_ops_branch,
++		CLK_INIT(gcc_blsp1_qup2_spi_apps_clk.c),
++	},
++};
++
++static struct branch_clk gcc_blsp1_qup3_i2c_apps_clk = {
++	.cbcr_reg = BLSP1_QUP3_I2C_APPS_CBCR,
++	.has_sibling = 0,
++	.base = &virt_bases[GCC_BASE],
++	.c = {
++		.dbg_name = "gcc_blsp1_qup3_i2c_apps_clk",
++		.parent = &blsp1_qup3_i2c_apps_clk_src.c,
++		.ops = &clk_ops_branch,
++		CLK_INIT(gcc_blsp1_qup3_i2c_apps_clk.c),
++	},
++};
++
++static struct branch_clk gcc_blsp1_qup3_spi_apps_clk = {
++	.cbcr_reg = BLSP1_QUP3_SPI_APPS_CBCR,
++	.has_sibling = 0,
++	.base = &virt_bases[GCC_BASE],
++	.c = {
++		.dbg_name = "gcc_blsp1_qup3_spi_apps_clk",
++		.parent = &blsp1_qup3_spi_apps_clk_src.c,
++		.ops = &clk_ops_branch,
++		CLK_INIT(gcc_blsp1_qup3_spi_apps_clk.c),
++	},
++};
++
++static struct branch_clk gcc_blsp1_qup4_i2c_apps_clk = {
++	.cbcr_reg = BLSP1_QUP4_I2C_APPS_CBCR,
++	.has_sibling = 0,
++	.base = &virt_bases[GCC_BASE],
++	.c = {
++		.dbg_name = "gcc_blsp1_qup4_i2c_apps_clk",
++		.parent = &blsp1_qup4_i2c_apps_clk_src.c,
++		.ops = &clk_ops_branch,
++		CLK_INIT(gcc_blsp1_qup4_i2c_apps_clk.c),
++	},
++};
++
++static struct branch_clk gcc_blsp1_qup4_spi_apps_clk = {
++	.cbcr_reg = BLSP1_QUP4_SPI_APPS_CBCR,
++	.has_sibling = 0,
++	.base = &virt_bases[GCC_BASE],
++	.c = {
++		.dbg_name = "gcc_blsp1_qup4_spi_apps_clk",
++		.parent = &blsp1_qup4_spi_apps_clk_src.c,
++		.ops = &clk_ops_branch,
++		CLK_INIT(gcc_blsp1_qup4_spi_apps_clk.c),
++	},
++};
++
++static struct branch_clk gcc_blsp1_uart1_apps_clk = {
++	.cbcr_reg = BLSP1_UART1_APPS_CBCR,
++	.has_sibling = 0,
++	.base = &virt_bases[GCC_BASE],
++	.c = {
++		.dbg_name = "gcc_blsp1_uart1_apps_clk",
++		.parent = &blsp1_uart1_apps_clk_src.c,
++		.ops = &clk_ops_branch,
++		CLK_INIT(gcc_blsp1_uart1_apps_clk.c),
++	},
++};
++
++static struct branch_clk gcc_blsp1_uart2_apps_clk = {
++	.cbcr_reg = BLSP1_UART2_APPS_CBCR,
++	.has_sibling = 0,
++	.base = &virt_bases[GCC_BASE],
++	.c = {
++		.dbg_name = "gcc_blsp1_uart2_apps_clk",
++		.parent = &blsp1_uart2_apps_clk_src.c,
++		.ops = &clk_ops_branch,
++		CLK_INIT(gcc_blsp1_uart2_apps_clk.c),
++	},
++};
++
++static struct branch_clk gcc_blsp2_qup1_i2c_apps_clk = {
++	.cbcr_reg = BLSP2_QUP1_I2C_APPS_CBCR,
++	.has_sibling = 0,
++	.base = &virt_bases[GCC_BASE],
++	.c = {
++		.dbg_name = "gcc_blsp2_qup1_i2c_apps_clk",
++		.parent = &blsp2_qup1_i2c_apps_clk_src.c,
++		.ops = &clk_ops_branch,
++		CLK_INIT(gcc_blsp2_qup1_i2c_apps_clk.c),
++	},
++};
++
++static struct branch_clk gcc_blsp2_qup1_spi_apps_clk = {
++	.cbcr_reg = BLSP2_QUP1_SPI_APPS_CBCR,
++	.has_sibling = 0,
++	.base = &virt_bases[GCC_BASE],
++	.c = {
++		.dbg_name = "gcc_blsp2_qup1_spi_apps_clk",
++		.parent = &blsp2_qup1_spi_apps_clk_src.c,
++		.ops = &clk_ops_branch,
++		CLK_INIT(gcc_blsp2_qup1_spi_apps_clk.c),
++	},
++};
++
++static struct branch_clk gcc_blsp2_qup2_i2c_apps_clk = {
++	.cbcr_reg = BLSP2_QUP2_I2C_APPS_CBCR,
++	.has_sibling = 0,
++	.base = &virt_bases[GCC_BASE],
++	.c = {
++		.dbg_name = "gcc_blsp2_qup2_i2c_apps_clk",
++		.parent = &blsp2_qup2_i2c_apps_clk_src.c,
++		.ops = &clk_ops_branch,
++		CLK_INIT(gcc_blsp2_qup2_i2c_apps_clk.c),
++	},
++};
++
++static struct branch_clk gcc_blsp2_qup2_spi_apps_clk = {
++	.cbcr_reg = BLSP2_QUP2_SPI_APPS_CBCR,
++	.has_sibling = 0,
++	.base = &virt_bases[GCC_BASE],
++	.c = {
++		.dbg_name = "gcc_blsp2_qup2_spi_apps_clk",
++		.parent = &blsp2_qup2_spi_apps_clk_src.c,
++		.ops = &clk_ops_branch,
++		CLK_INIT(gcc_blsp2_qup2_spi_apps_clk.c),
++	},
++};
++
++static struct branch_clk gcc_blsp2_qup3_i2c_apps_clk = {
++	.cbcr_reg = BLSP2_QUP3_I2C_APPS_CBCR,
++	.has_sibling = 0,
++	.base = &virt_bases[GCC_BASE],
++	.c = {
++		.dbg_name = "gcc_blsp2_qup3_i2c_apps_clk",
++		.parent = &blsp2_qup3_i2c_apps_clk_src.c,
++		.ops = &clk_ops_branch,
++		CLK_INIT(gcc_blsp2_qup3_i2c_apps_clk.c),
++	},
++};
++
++static struct branch_clk gcc_blsp2_qup3_spi_apps_clk = {
++	.cbcr_reg = BLSP2_QUP3_SPI_APPS_CBCR,
++	.has_sibling = 0,
++	.base = &virt_bases[GCC_BASE],
++	.c = {
++		.dbg_name = "gcc_blsp2_qup3_spi_apps_clk",
++		.parent = &blsp2_qup3_spi_apps_clk_src.c,
++		.ops = &clk_ops_branch,
++		CLK_INIT(gcc_blsp2_qup3_spi_apps_clk.c),
++	},
++};
++
++static struct branch_clk gcc_blsp2_qup4_i2c_apps_clk = {
++	.cbcr_reg = BLSP2_QUP4_I2C_APPS_CBCR,
++	.has_sibling = 0,
++	.base = &virt_bases[GCC_BASE],
++	.c = {
++		.dbg_name = "gcc_blsp2_qup4_i2c_apps_clk",
++		.parent = &blsp2_qup4_i2c_apps_clk_src.c,
++		.ops = &clk_ops_branch,
++		CLK_INIT(gcc_blsp2_qup4_i2c_apps_clk.c),
++	},
++};
++
++static struct branch_clk gcc_blsp2_qup4_spi_apps_clk = {
++	.cbcr_reg = BLSP2_QUP4_SPI_APPS_CBCR,
++	.has_sibling = 0,
++	.base = &virt_bases[GCC_BASE],
++	.c = {
++		.dbg_name = "gcc_blsp2_qup4_spi_apps_clk",
++		.parent = &blsp2_qup4_spi_apps_clk_src.c,
++		.ops = &clk_ops_branch,
++		CLK_INIT(gcc_blsp2_qup4_spi_apps_clk.c),
++	},
++};
++
++static struct branch_clk gcc_blsp2_uart1_apps_clk = {
++	.cbcr_reg = BLSP2_UART1_APPS_CBCR,
++	.has_sibling = 0,
++	.base = &virt_bases[GCC_BASE],
++	.c = {
++		.dbg_name = "gcc_blsp2_uart1_apps_clk",
++		.parent = &blsp2_uart1_apps_clk_src.c,
++		.ops = &clk_ops_branch,
++		CLK_INIT(gcc_blsp2_uart1_apps_clk.c),
++	},
++};
++
++static struct branch_clk gcc_blsp2_uart2_apps_clk = {
++	.cbcr_reg = BLSP2_UART2_APPS_CBCR,
++	.has_sibling = 0,
++	.base = &virt_bases[GCC_BASE],
++	.c = {
++		.dbg_name = "gcc_blsp2_uart2_apps_clk",
++		.parent = &blsp2_uart2_apps_clk_src.c,
++		.ops = &clk_ops_branch,
++		CLK_INIT(gcc_blsp2_uart2_apps_clk.c),
++	},
++};
++
++static struct branch_clk gcc_camss_cci_ahb_clk = {
++	.cbcr_reg = CAMSS_CCI_AHB_CBCR,
++	.has_sibling = 0,
++	.base = &virt_bases[GCC_BASE],
++	.c = {
++		.dbg_name = "gcc_camss_cci_ahb_clk",
++		.parent = &camss_top_ahb_clk_src.c,
++		.ops = &clk_ops_branch,
++		CLK_INIT(gcc_camss_cci_ahb_clk.c),
++	},
++};
++
++static struct branch_clk gcc_camss_cci_clk = {
++	.cbcr_reg = CAMSS_CCI_CBCR,
++	.has_sibling = 0,
++	.base = &virt_bases[GCC_BASE],
++	.c = {
++		.dbg_name = "gcc_camss_cci_clk",
++		.parent = &cci_clk_src.c,
++		.ops = &clk_ops_branch,
++		CLK_INIT(gcc_camss_cci_clk.c),
++	},
++};
++
++static struct branch_clk gcc_camss_cpp_ahb_clk = {
++	.cbcr_reg = CAMSS_CPP_AHB_CBCR,
++	.has_sibling = 0,
++	.base = &virt_bases[GCC_BASE],
++	.c = {
++		.dbg_name = "gcc_camss_cpp_ahb_clk",
++		.parent = &camss_top_ahb_clk_src.c,
++		.ops = &clk_ops_branch,
++		CLK_INIT(gcc_camss_cpp_ahb_clk.c),
++	},
++};
++
++static struct branch_clk gcc_camss_cpp_axi_clk = {
++	.cbcr_reg = CAMSS_CPP_AXI_CBCR,
++	.has_sibling = 0,
++	.base = &virt_bases[GCC_BASE],
++	.c = {
++		.dbg_name = "gcc_camss_cpp_axi_clk",
++		.ops = &clk_ops_branch,
++		CLK_INIT(gcc_camss_cpp_axi_clk.c),
++	},
++};
++
++static struct branch_clk gcc_camss_cpp_clk = {
++	.cbcr_reg = CAMSS_CPP_CBCR,
++	.has_sibling = 0,
++	.base = &virt_bases[GCC_BASE],
++	.c = {
++		.dbg_name = "gcc_camss_cpp_clk",
++		.parent = &cpp_clk_src.c,
++		.ops = &clk_ops_branch,
++		CLK_INIT(gcc_camss_cpp_clk.c),
++	},
++};
++
++static struct branch_clk gcc_camss_csi0_ahb_clk = {
++	.cbcr_reg = CAMSS_CSI0_AHB_CBCR,
++	.has_sibling = 0,
++	.base = &virt_bases[GCC_BASE],
++	.c = {
++		.dbg_name = "gcc_camss_csi0_ahb_clk",
++		.parent = &camss_top_ahb_clk_src.c,
++		.ops = &clk_ops_branch,
++		CLK_INIT(gcc_camss_csi0_ahb_clk.c),
++	},
++};
++
++static struct branch_clk gcc_camss_csi0_clk = {
++	.cbcr_reg = CAMSS_CSI0_CBCR,
++	.has_sibling = 0,
++	.base = &virt_bases[GCC_BASE],
++	.c = {
++		.dbg_name = "gcc_camss_csi0_clk",
++		.parent = &csi0_clk_src.c,
++		.ops = &clk_ops_branch,
++		CLK_INIT(gcc_camss_csi0_clk.c),
++	},
++};
++
++static struct branch_clk gcc_camss_csi0phy_clk = {
++	.cbcr_reg = CAMSS_CSI0PHY_CBCR,
++	.has_sibling = 0,
++	.base = &virt_bases[GCC_BASE],
++	.c = {
++		.dbg_name = "gcc_camss_csi0phy_clk",
++		.parent = &csi0_clk_src.c,
++		.ops = &clk_ops_branch,
++		CLK_INIT(gcc_camss_csi0phy_clk.c),
++	},
++};
++
++static struct branch_clk gcc_camss_csi0pix_clk = {
++	.cbcr_reg = CAMSS_CSI0PIX_CBCR,
++	.has_sibling = 0,
++	.base = &virt_bases[GCC_BASE],
++	.c = {
++		.dbg_name = "gcc_camss_csi0pix_clk",
++		.parent = &csi0_clk_src.c,
++		.ops = &clk_ops_branch,
++		CLK_INIT(gcc_camss_csi0pix_clk.c),
++	},
++};
++
++static struct branch_clk gcc_camss_csi0rdi_clk = {
++	.cbcr_reg = CAMSS_CSI0RDI_CBCR,
++	.has_sibling = 0,
++	.base = &virt_bases[GCC_BASE],
++	.c = {
++		.dbg_name = "gcc_camss_csi0rdi_clk",
++		.parent = &csi0_clk_src.c,
++		.ops = &clk_ops_branch,
++		CLK_INIT(gcc_camss_csi0rdi_clk.c),
++	},
++};
++
++static struct branch_clk gcc_camss_csi1_ahb_clk = {
++	.cbcr_reg = CAMSS_CSI1_AHB_CBCR,
++	.has_sibling = 0,
++	.base = &virt_bases[GCC_BASE],
++	.c = {
++		.dbg_name = "gcc_camss_csi1_ahb_clk",
++		.parent = &camss_top_ahb_clk_src.c,
++		.ops = &clk_ops_branch,
++		CLK_INIT(gcc_camss_csi1_ahb_clk.c),
++	},
++};
++
++static struct branch_clk gcc_camss_csi1_clk = {
++	.cbcr_reg = CAMSS_CSI1_CBCR,
++	.has_sibling = 0,
++	.base = &virt_bases[GCC_BASE],
++	.c = {
++		.dbg_name = "gcc_camss_csi1_clk",
++		.parent = &csi1_clk_src.c,
++		.ops = &clk_ops_branch,
++		CLK_INIT(gcc_camss_csi1_clk.c),
++	},
++};
++
++static struct branch_clk gcc_camss_csi1phy_clk = {
++	.cbcr_reg = CAMSS_CSI1PHY_CBCR,
++	.has_sibling = 0,
++	.base = &virt_bases[GCC_BASE],
++	.c = {
++		.dbg_name = "gcc_camss_csi1phy_clk",
++		.parent = &csi1_clk_src.c,
++		.ops = &clk_ops_branch,
++		CLK_INIT(gcc_camss_csi1phy_clk.c),
++	},
++};
++
++static struct branch_clk gcc_camss_csi1pix_clk = {
++	.cbcr_reg = CAMSS_CSI1PIX_CBCR,
++	.has_sibling = 0,
++	.base = &virt_bases[GCC_BASE],
++	.c = {
++		.dbg_name = "gcc_camss_csi1pix_clk",
++		.parent = &csi1_clk_src.c,
++		.ops = &clk_ops_branch,
++		CLK_INIT(gcc_camss_csi1pix_clk.c),
++	},
++};
++
++static struct branch_clk gcc_camss_csi1rdi_clk = {
++	.cbcr_reg = CAMSS_CSI1RDI_CBCR,
++	.has_sibling = 0,
++	.base = &virt_bases[GCC_BASE],
++	.c = {
++		.dbg_name = "gcc_camss_csi1rdi_clk",
++		.parent = &csi1_clk_src.c,
++		.ops = &clk_ops_branch,
++		CLK_INIT(gcc_camss_csi1rdi_clk.c),
++	},
++};
++
++static struct branch_clk gcc_camss_csi2_ahb_clk = {
++	.cbcr_reg = CAMSS_CSI2_AHB_CBCR,
++	.has_sibling = 0,
++	.base = &virt_bases[GCC_BASE],
++	.c = {
++		.dbg_name = "gcc_camss_csi2_ahb_clk",
++		.parent = &camss_top_ahb_clk_src.c,
++		.ops = &clk_ops_branch,
++		CLK_INIT(gcc_camss_csi2_ahb_clk.c),
++	},
++};
++
++static struct branch_clk gcc_camss_csi2_clk = {
++	.cbcr_reg = CAMSS_CSI2_CBCR,
++	.has_sibling = 0,
++	.base = &virt_bases[GCC_BASE],
++	.c = {
++		.dbg_name = "gcc_camss_csi2_clk",
++		.parent = &csi2_clk_src.c,
++		.ops = &clk_ops_branch,
++		CLK_INIT(gcc_camss_csi2_clk.c),
++	},
++};
++
++static struct branch_clk gcc_camss_csi2phy_clk = {
++	.cbcr_reg = CAMSS_CSI2PHY_CBCR,
++	.has_sibling = 0,
++	.base = &virt_bases[GCC_BASE],
++	.c = {
++		.dbg_name = "gcc_camss_csi2phy_clk",
++		.parent = &csi2_clk_src.c,
++		.ops = &clk_ops_branch,
++		CLK_INIT(gcc_camss_csi2phy_clk.c),
++	},
++};
++
++static struct branch_clk gcc_camss_csi2pix_clk = {
++	.cbcr_reg = CAMSS_CSI2PIX_CBCR,
++	.has_sibling = 0,
++	.base = &virt_bases[GCC_BASE],
++	.c = {
++		.dbg_name = "gcc_camss_csi2pix_clk",
++		.parent = &csi2_clk_src.c,
++		.ops = &clk_ops_branch,
++		CLK_INIT(gcc_camss_csi2pix_clk.c),
++	},
++};
++
++static struct branch_clk gcc_camss_csi2rdi_clk = {
++	.cbcr_reg = CAMSS_CSI2RDI_CBCR,
++	.has_sibling = 0,
++	.base = &virt_bases[GCC_BASE],
++	.c = {
++		.dbg_name = "gcc_camss_csi2rdi_clk",
++		.parent = &csi2_clk_src.c,
++		.ops = &clk_ops_branch,
++		CLK_INIT(gcc_camss_csi2rdi_clk.c),
++	},
++};
++
++static struct branch_clk gcc_camss_csi_vfe0_clk = {
++	.cbcr_reg = CAMSS_CSI_VFE0_CBCR,
++	.has_sibling = 0,
++	.base = &virt_bases[GCC_BASE],
++	.c = {
++		.dbg_name = "gcc_camss_csi_vfe0_clk",
++		.parent = &vfe0_clk_src.c,
++		.ops = &clk_ops_branch,
++		CLK_INIT(gcc_camss_csi_vfe0_clk.c),
++	},
++};
++
++static struct branch_clk gcc_camss_csi_vfe1_clk = {
++	.cbcr_reg = CAMSS_CSI_VFE1_CBCR,
++	.has_sibling = 0,
++	.base = &virt_bases[GCC_BASE],
++	.c = {
++		.dbg_name = "gcc_camss_csi_vfe1_clk",
++		.parent = &vfe1_clk_src.c,
++		.ops = &clk_ops_branch,
++		CLK_INIT(gcc_camss_csi_vfe1_clk.c),
++	},
++};
++
++static struct branch_clk gcc_camss_gp0_clk = {
++	.cbcr_reg = CAMSS_GP0_CBCR,
++	.has_sibling = 0,
++	.base = &virt_bases[GCC_BASE],
++	.c = {
++		.dbg_name = "gcc_camss_gp0_clk",
++		.parent = &camss_gp0_clk_src.c,
++		.ops = &clk_ops_branch,
++		CLK_INIT(gcc_camss_gp0_clk.c),
++	},
++};
++
++static struct branch_clk gcc_camss_gp1_clk = {
++	.cbcr_reg = CAMSS_GP1_CBCR,
++	.has_sibling = 0,
++	.base = &virt_bases[GCC_BASE],
++	.c = {
++		.dbg_name = "gcc_camss_gp1_clk",
++		.parent = &camss_gp1_clk_src.c,
++		.ops = &clk_ops_branch,
++		CLK_INIT(gcc_camss_gp1_clk.c),
++	},
++};
++
++static struct branch_clk gcc_camss_ispif_ahb_clk = {
++	.cbcr_reg = CAMSS_ISPIF_AHB_CBCR,
++	.has_sibling = 0,
++	.base = &virt_bases[GCC_BASE],
++	.c = {
++		.dbg_name = "gcc_camss_ispif_ahb_clk",
++		.parent = &camss_top_ahb_clk_src.c,
++		.ops = &clk_ops_branch,
++		CLK_INIT(gcc_camss_ispif_ahb_clk.c),
++	},
++};
++
++static struct branch_clk gcc_camss_jpeg0_clk = {
++	.cbcr_reg = CAMSS_JPEG0_CBCR,
++	.has_sibling = 0,
++	.base = &virt_bases[GCC_BASE],
++	.c = {
++		.dbg_name = "gcc_camss_jpeg0_clk",
++		.parent = &jpeg0_clk_src.c,
++		.ops = &clk_ops_branch,
++		CLK_INIT(gcc_camss_jpeg0_clk.c),
++	},
++};
++
++static struct branch_clk gcc_camss_jpeg_ahb_clk = {
++	.cbcr_reg = CAMSS_JPEG_AHB_CBCR,
++	.has_sibling = 0,
++	.base = &virt_bases[GCC_BASE],
++	.c = {
++		.dbg_name = "gcc_camss_jpeg_ahb_clk",
++		.parent = &camss_top_ahb_clk_src.c,
++		.ops = &clk_ops_branch,
++		CLK_INIT(gcc_camss_jpeg_ahb_clk.c),
++	},
++};
++
++static struct branch_clk gcc_camss_jpeg_axi_clk = {
++	.cbcr_reg = CAMSS_JPEG_AXI_CBCR,
++	.has_sibling = 0,
++	.base = &virt_bases[GCC_BASE],
++	.c = {
++		.dbg_name = "gcc_camss_jpeg_axi_clk",
++		.ops = &clk_ops_branch,
++		CLK_INIT(gcc_camss_jpeg_axi_clk.c),
++	},
++};
++
++
++static struct branch_clk gcc_camss_mclk0_clk = {
++	.cbcr_reg = CAMSS_MCLK0_CBCR,
++	.has_sibling = 0,
++	.base = &virt_bases[GCC_BASE],
++	.c = {
++		.dbg_name = "gcc_camss_mclk0_clk",
++		.parent = &mclk0_clk_src.c,
++		.ops = &clk_ops_branch,
++		CLK_INIT(gcc_camss_mclk0_clk.c),
++	},
++};
++
++static struct branch_clk gcc_camss_mclk1_clk = {
++	.cbcr_reg = CAMSS_MCLK1_CBCR,
++	.has_sibling = 0,
++	.base = &virt_bases[GCC_BASE],
++	.c = {
++		.dbg_name = "gcc_camss_mclk1_clk",
++		.parent = &mclk1_clk_src.c,
++		.ops = &clk_ops_branch,
++		CLK_INIT(gcc_camss_mclk1_clk.c),
++	},
++};
++
++static struct branch_clk gcc_camss_mclk2_clk = {
++	.cbcr_reg = CAMSS_MCLK2_CBCR,
++	.has_sibling = 0,
++	.base = &virt_bases[GCC_BASE],
++	.c = {
++		.dbg_name = "gcc_camss_mclk2_clk",
++		.parent = &mclk2_clk_src.c,
++		.ops = &clk_ops_branch,
++		CLK_INIT(gcc_camss_mclk2_clk.c),
++	},
++};
++
++static struct branch_clk gcc_camss_micro_ahb_clk = {
++	.cbcr_reg = CAMSS_MICRO_AHB_CBCR,
++	.bcr_reg = CAMSS_MICRO_BCR,
++	.has_sibling = 0,
++	.base = &virt_bases[GCC_BASE],
++	.c = {
++		.dbg_name = "gcc_camss_micro_ahb_clk",
++		.parent = &camss_top_ahb_clk_src.c,
++		.ops = &clk_ops_branch,
++		CLK_INIT(gcc_camss_micro_ahb_clk.c),
++	},
++};
++
++static struct branch_clk gcc_camss_csi0phytimer_clk = {
++	.cbcr_reg = CAMSS_CSI0PHYTIMER_CBCR,
++	.has_sibling = 0,
++	.base = &virt_bases[GCC_BASE],
++	.c = {
++		.dbg_name = "gcc_camss_csi0phytimer_clk",
++		.parent = &csi0phytimer_clk_src.c,
++		.ops = &clk_ops_branch,
++		CLK_INIT(gcc_camss_csi0phytimer_clk.c),
++	},
++};
++
++static struct branch_clk gcc_camss_csi1phytimer_clk = {
++	.cbcr_reg = CAMSS_CSI1PHYTIMER_CBCR,
++	.has_sibling = 0,
++	.base = &virt_bases[GCC_BASE],
++	.c = {
++		.dbg_name = "gcc_camss_csi1phytimer_clk",
++		.parent = &csi1phytimer_clk_src.c,
++		.ops = &clk_ops_branch,
++		CLK_INIT(gcc_camss_csi1phytimer_clk.c),
++	},
++};
++
++static struct branch_clk gcc_camss_ahb_clk = {
++	.cbcr_reg = CAMSS_AHB_CBCR,
++	.has_sibling = 1,
++	.base = &virt_bases[GCC_BASE],
++	.c = {
++		.dbg_name = "gcc_camss_ahb_clk",
++		.ops = &clk_ops_branch,
++		CLK_INIT(gcc_camss_ahb_clk.c),
++	},
++};
++
++static struct branch_clk gcc_camss_top_ahb_clk = {
++	.cbcr_reg = CAMSS_TOP_AHB_CBCR,
++	.has_sibling = 0,
++	.base = &virt_bases[GCC_BASE],
++	.c = {
++		.dbg_name = "gcc_camss_top_ahb_clk",
++		.parent = &camss_top_ahb_clk_src.c,
++		.ops = &clk_ops_branch,
++		CLK_INIT(gcc_camss_top_ahb_clk.c),
++	},
++};
++
++static struct branch_clk gcc_camss_vfe0_clk = {
++	.cbcr_reg = CAMSS_VFE0_CBCR,
++	.has_sibling = 0,
++	.base = &virt_bases[GCC_BASE],
++	.c = {
++		.dbg_name = "gcc_camss_vfe0_clk",
++		.parent = &vfe0_clk_src.c,
++		.ops = &clk_ops_branch,
++		CLK_INIT(gcc_camss_vfe0_clk.c),
++	},
++};
++
++static struct branch_clk gcc_camss_vfe_ahb_clk = {
++	.cbcr_reg = CAMSS_VFE_AHB_CBCR,
++	.has_sibling = 0,
++	.base = &virt_bases[GCC_BASE],
++	.c = {
++		.dbg_name = "gcc_camss_vfe_ahb_clk",
++		.parent = &camss_top_ahb_clk_src.c,
++		.ops = &clk_ops_branch,
++		CLK_INIT(gcc_camss_vfe_ahb_clk.c),
++	},
++};
++
++static struct branch_clk gcc_camss_vfe_axi_clk = {
++	.cbcr_reg = CAMSS_VFE_AXI_CBCR,
++	.has_sibling = 0,
++	.base = &virt_bases[GCC_BASE],
++	.c = {
++		.dbg_name = "gcc_camss_vfe_axi_clk",
++		.ops = &clk_ops_branch,
++		CLK_INIT(gcc_camss_vfe_axi_clk.c),
++	},
++};
++
++
++static struct branch_clk gcc_camss_vfe1_ahb_clk = {
++	.cbcr_reg = CAMSS_VFE1_AHB_CBCR,
++	.has_sibling = 0,
++	.base = &virt_bases[GCC_BASE],
++	.c = {
++		.dbg_name = "gcc_camss_vfe1_ahb_clk",
++		.parent = &camss_top_ahb_clk_src.c,
++		.ops = &clk_ops_branch,
++		CLK_INIT(gcc_camss_vfe1_ahb_clk.c),
++	},
++};
++
++static struct branch_clk gcc_camss_vfe1_axi_clk = {
++	.cbcr_reg = CAMSS_VFE1_AXI_CBCR,
++	.has_sibling = 0,
++	.base = &virt_bases[GCC_BASE],
++	.c = {
++		.dbg_name = "gcc_camss_vfe1_axi_clk",
++		.ops = &clk_ops_branch,
++		CLK_INIT(gcc_camss_vfe1_axi_clk.c),
++	},
++};
++
++static struct branch_clk gcc_camss_vfe1_clk = {
++	.cbcr_reg = CAMSS_VFE1_CBCR,
++	.has_sibling = 0,
++	.base = &virt_bases[GCC_BASE],
++	.c = {
++		.dbg_name = "gcc_camss_vfe1_clk",
++		.parent = &vfe1_clk_src.c,
++		.ops = &clk_ops_branch,
++		CLK_INIT(gcc_camss_vfe1_clk.c),
++	},
++};
++
++static struct branch_clk gcc_dcc_clk = {
++	.cbcr_reg = DCC_CBCR,
++	.has_sibling = 0,
++	.base = &virt_bases[GCC_BASE],
++	.c = {
++		.dbg_name = "gcc_dcc_clk",
++		.ops = &clk_ops_branch,
++		CLK_INIT(gcc_dcc_clk.c),
++	},
++};
++
++static struct gate_clk gcc_oxili_gmem_clk = {
++	.en_reg = OXILI_GMEM_CBCR,
++	.en_mask = BIT(0),
++	.delay_us = 50,
++	.base = &virt_bases[GFX_BASE],
++	.c = {
++		.dbg_name = "gcc_oxili_gmem_clk",
++		.parent = &gfx3d_clk_src.c,
++		.ops = &clk_ops_gate,
++		CLK_INIT(gcc_oxili_gmem_clk.c),
++	},
++};
++
++static struct branch_clk gcc_gp1_clk = {
++	.cbcr_reg = GP1_CBCR,
++	.has_sibling = 0,
++	.base = &virt_bases[GCC_BASE],
++	.c = {
++		.dbg_name = "gcc_gp1_clk",
++		.parent = &gp1_clk_src.c,
++		.ops = &clk_ops_branch,
++		CLK_INIT(gcc_gp1_clk.c),
++	},
++};
++
++static struct branch_clk gcc_gp2_clk = {
++	.cbcr_reg = GP2_CBCR,
++	.has_sibling = 0,
++	.base = &virt_bases[GCC_BASE],
++	.c = {
++		.dbg_name = "gcc_gp2_clk",
++		.parent = &gp2_clk_src.c,
++		.ops = &clk_ops_branch,
++		CLK_INIT(gcc_gp2_clk.c),
++	},
++};
++
++static struct branch_clk gcc_gp3_clk = {
++	.cbcr_reg = GP3_CBCR,
++	.has_sibling = 0,
++	.base = &virt_bases[GCC_BASE],
++	.c = {
++		.dbg_name = "gcc_gp3_clk",
++		.parent = &gp3_clk_src.c,
++		.ops = &clk_ops_branch,
++		CLK_INIT(gcc_gp3_clk.c),
++	},
++};
++
++static struct branch_clk gcc_mdss_ahb_clk = {
++	.cbcr_reg = MDSS_AHB_CBCR,
++	.has_sibling = 1,
++	.base = &virt_bases[GCC_BASE],
++	.c = {
++		.dbg_name = "gcc_mdss_ahb_clk",
++		.ops = &clk_ops_branch,
++		CLK_INIT(gcc_mdss_ahb_clk.c),
++	},
++};
++
++static struct branch_clk gcc_mdss_axi_clk = {
++	.cbcr_reg = MDSS_AXI_CBCR,
++	.has_sibling = 0,
++	.base = &virt_bases[GCC_BASE],
++	.c = {
++		.dbg_name = "gcc_mdss_axi_clk",
++		.ops = &clk_ops_branch,
++		CLK_INIT(gcc_mdss_axi_clk.c),
++	},
++};
++
++static struct branch_clk gcc_mdss_byte0_clk = {
++	.cbcr_reg = MDSS_BYTE0_CBCR,
++	.has_sibling = 0,
++	.base = &virt_bases[MDSS_BASE],
++	.c = {
++		.dbg_name = "gcc_mdss_byte0_clk",
++		.parent = &byte0_clk_src.c,
++		.ops = &clk_ops_branch,
++		.flags = CLKFLAG_NO_RATE_CACHE,
++		CLK_INIT(gcc_mdss_byte0_clk.c),
++	},
++};
++
++static struct branch_clk gcc_mdss_byte1_clk = {
++	.cbcr_reg = MDSS_BYTE1_CBCR,
++	.has_sibling = 0,
++	.base = &virt_bases[MDSS_BASE],
++	.c = {
++		.dbg_name = "gcc_mdss_byte1_clk",
++		.parent = &byte1_clk_src.c,
++		.ops = &clk_ops_branch,
++		.flags = CLKFLAG_NO_RATE_CACHE,
++		CLK_INIT(gcc_mdss_byte1_clk.c),
++	},
++};
++
++static struct branch_clk gcc_mdss_esc0_clk = {
++	.cbcr_reg = MDSS_ESC0_CBCR,
++	.has_sibling = 0,
++	.base = &virt_bases[GCC_BASE],
++	.c = {
++		.dbg_name = "gcc_mdss_esc0_clk",
++		.parent = &esc0_clk_src.c,
++		.ops = &clk_ops_branch,
++		CLK_INIT(gcc_mdss_esc0_clk.c),
++	},
++};
++
++static struct branch_clk gcc_mdss_esc1_clk = {
++	.cbcr_reg = MDSS_ESC1_CBCR,
++	.has_sibling = 0,
++	.base = &virt_bases[GCC_BASE],
++	.c = {
++		.dbg_name = "gcc_mdss_esc1_clk",
++		.parent = &esc1_clk_src.c,
++		.ops = &clk_ops_branch,
++		CLK_INIT(gcc_mdss_esc1_clk.c),
++	},
++};
++
++static struct branch_clk gcc_mdss_mdp_clk = {
++	.cbcr_reg = MDSS_MDP_CBCR,
++	.has_sibling = 0,
++	.base = &virt_bases[GCC_BASE],
++	.c = {
++		.dbg_name = "gcc_mdss_mdp_clk",
++		.parent = &mdp_clk_src.c,
++		.ops = &clk_ops_branch,
++		CLK_INIT(gcc_mdss_mdp_clk.c),
++	},
++};
++
++static struct branch_clk gcc_mdss_pclk0_clk = {
++	.cbcr_reg = MDSS_PCLK0_CBCR,
++	.has_sibling = 0,
++	.base = &virt_bases[MDSS_BASE],
++	.c = {
++		.dbg_name = "gcc_mdss_pclk0_clk",
++		.parent = &pclk0_clk_src.c,
++		.ops = &clk_ops_branch,
++		.flags = CLKFLAG_NO_RATE_CACHE,
++		CLK_INIT(gcc_mdss_pclk0_clk.c),
++	},
++};
++
++static struct branch_clk gcc_mdss_pclk1_clk = {
++	.cbcr_reg = MDSS_PCLK1_CBCR,
++	.has_sibling = 0,
++	.base = &virt_bases[MDSS_BASE],
++	.c = {
++		.dbg_name = "gcc_mdss_pclk1_clk",
++		.parent = &pclk1_clk_src.c,
++		.ops = &clk_ops_branch,
++		.flags = CLKFLAG_NO_RATE_CACHE,
++		CLK_INIT(gcc_mdss_pclk1_clk.c),
++	},
++};
++
++static struct branch_clk gcc_mdss_vsync_clk = {
++	.cbcr_reg = MDSS_VSYNC_CBCR,
++	.has_sibling = 0,
++	.base = &virt_bases[GCC_BASE],
++	.c = {
++		.dbg_name = "gcc_mdss_vsync_clk",
++		.parent = &vsync_clk_src.c,
++		.ops = &clk_ops_branch,
++		CLK_INIT(gcc_mdss_vsync_clk.c),
++	},
++};
++
++static struct branch_clk gcc_mss_cfg_ahb_clk = {
++	.cbcr_reg = MSS_CFG_AHB_CBCR,
++	.has_sibling = 1,
++	.base = &virt_bases[GCC_BASE],
++	.c = {
++		.dbg_name = "gcc_mss_cfg_ahb_clk",
++		.ops = &clk_ops_branch,
++		CLK_INIT(gcc_mss_cfg_ahb_clk.c),
++	},
++};
++
++static struct branch_clk gcc_mss_q6_bimc_axi_clk = {
++	.cbcr_reg = MSS_Q6_BIMC_AXI_CBCR,
++	.has_sibling = 0,
++	.base = &virt_bases[GCC_BASE],
++	.c = {
++		.dbg_name = "gcc_mss_q6_bimc_axi_clk",
++		.ops = &clk_ops_branch,
++		CLK_INIT(gcc_mss_q6_bimc_axi_clk.c),
++	},
++};
++
++static struct branch_clk gcc_bimc_gfx_clk = {
++	.cbcr_reg = BIMC_GFX_CBCR,
++	.has_sibling = 0,
++	.base = &virt_bases[GFX_BASE],
++	.c = {
++		.dbg_name = "gcc_bimc_gfx_clk",
++		.ops = &clk_ops_branch,
++		CLK_INIT(gcc_bimc_gfx_clk.c),
++	},
++};
++
++static struct branch_clk gcc_oxili_ahb_clk = {
++	.cbcr_reg = OXILI_AHB_CBCR,
++	.has_sibling = 1,
++	.base = &virt_bases[GFX_BASE],
++	.c = {
++		.dbg_name = "gcc_oxili_ahb_clk",
++		.ops = &clk_ops_branch,
++		CLK_INIT(gcc_oxili_ahb_clk.c),
++	},
++};
++
++static struct branch_clk gcc_oxili_aon_clk = {
++	.cbcr_reg = OXILI_AON_CBCR,
++	.has_sibling = 0,
++	.base = &virt_bases[GFX_BASE],
++	.c = {
++		.dbg_name = "gcc_oxili_aon_clk",
++		.parent = &gfx3d_clk_src.c,
++		.ops = &clk_ops_branch,
++		CLK_INIT(gcc_oxili_aon_clk.c),
++	},
++};
++
++static struct branch_clk gcc_oxili_gfx3d_clk = {
++	.cbcr_reg = OXILI_GFX3D_CBCR,
++	.has_sibling = 0,
++	.base = &virt_bases[GFX_BASE],
++	.c = {
++		.dbg_name = "gcc_oxili_gfx3d_clk",
++		.parent = &gfx3d_clk_src.c,
++		VDD_DIG_FMAX_MAP5(LOWER, 300000000, LOW, 366670000,
++				NOMINAL, 432000000, NOM_PLUS, 480000000,
++				HIGH, 600000000),
++		.ops = &clk_ops_branch,
++		CLK_INIT(gcc_oxili_gfx3d_clk.c),
++	},
++};
++
++static struct branch_clk gcc_oxili_timer_clk = {
++	.cbcr_reg = OXILI_TIMER_CBCR,
++	.has_sibling = 0,
++	.base = &virt_bases[GFX_BASE],
++	.c = {
++		.dbg_name = "gcc_oxili_timer_clk",
++		.parent = &xo_clk_src.c,
++		.ops = &clk_ops_branch,
++		CLK_INIT(gcc_oxili_timer_clk.c),
++	},
++};
++
++static struct branch_clk gcc_pdm2_clk = {
++	.cbcr_reg = PDM2_CBCR,
++	.has_sibling = 0,
++	.base = &virt_bases[GCC_BASE],
++	.c = {
++		.dbg_name = "gcc_pdm2_clk",
++		.parent = &pdm2_clk_src.c,
++		.ops = &clk_ops_branch,
++		CLK_INIT(gcc_pdm2_clk.c),
++	},
++};
++
++static struct branch_clk gcc_pdm_ahb_clk = {
++	.cbcr_reg = PDM_AHB_CBCR,
++	.has_sibling = 1,
++	.base = &virt_bases[GCC_BASE],
++	.c = {
++		.dbg_name = "gcc_pdm_ahb_clk",
++		.ops = &clk_ops_branch,
++		CLK_INIT(gcc_pdm_ahb_clk.c),
++	},
++};
++
++
++static struct branch_clk gcc_rbcpr_gfx_ahb_clk = {
++	.cbcr_reg = RBCPR_GFX_AHB_CBCR,
++	.has_sibling = 1,
++	.base = &virt_bases[GCC_BASE],
++	.c = {
++		.dbg_name = "gcc_rbcpr_gfx_ahb_clk",
++		.ops = &clk_ops_branch,
++		CLK_INIT(gcc_rbcpr_gfx_ahb_clk.c),
++	},
++};
++
++static struct branch_clk gcc_rbcpr_gfx_clk = {
++	.cbcr_reg = RBCPR_GFX_CBCR,
++	.has_sibling = 0,
++	.base = &virt_bases[GCC_BASE],
++	.c = {
++		.dbg_name = "gcc_rbcpr_gfx_clk",
++		.parent = &rbcpr_gfx_clk_src.c,
++		.ops = &clk_ops_branch,
++		CLK_INIT(gcc_rbcpr_gfx_clk.c),
++	},
++};
++
++static struct branch_clk gcc_sdcc1_ahb_clk = {
++	.cbcr_reg = SDCC1_AHB_CBCR,
++	.has_sibling = 1,
++	.base = &virt_bases[GCC_BASE],
++	.c = {
++		.dbg_name = "gcc_sdcc1_ahb_clk",
++		.ops = &clk_ops_branch,
++		CLK_INIT(gcc_sdcc1_ahb_clk.c),
++	},
++};
++
++static struct branch_clk gcc_sdcc1_apps_clk = {
++	.cbcr_reg = SDCC1_APPS_CBCR,
++	.has_sibling = 0,
++	.base = &virt_bases[GCC_BASE],
++	.c = {
++		.dbg_name = "gcc_sdcc1_apps_clk",
++		.parent = &sdcc1_apps_clk_src.c,
++		.ops = &clk_ops_branch,
++		CLK_INIT(gcc_sdcc1_apps_clk.c),
++	},
++};
++
++static struct branch_clk gcc_sdcc1_ice_core_clk = {
++	.cbcr_reg = SDCC1_ICE_CORE_CBCR,
++	.has_sibling = 0,
++	.base = &virt_bases[GCC_BASE],
++	.c = {
++		.dbg_name = "gcc_sdcc1_ice_core_clk",
++		.parent = &sdcc1_ice_core_clk_src.c,
++		.ops = &clk_ops_branch,
++		CLK_INIT(gcc_sdcc1_ice_core_clk.c),
++	},
++};
++
++static struct branch_clk gcc_sdcc2_ahb_clk = {
++	.cbcr_reg = SDCC2_AHB_CBCR,
++	.has_sibling = 1,
++	.base = &virt_bases[GCC_BASE],
++	.c = {
++		.dbg_name = "gcc_sdcc2_ahb_clk",
++		.ops = &clk_ops_branch,
++		CLK_INIT(gcc_sdcc2_ahb_clk.c),
++	},
++};
++
++static struct branch_clk gcc_sdcc2_apps_clk = {
++	.cbcr_reg = SDCC2_APPS_CBCR,
++	.has_sibling = 0,
++	.base = &virt_bases[GCC_BASE],
++	.c = {
++		.dbg_name = "gcc_sdcc2_apps_clk",
++		.parent = &sdcc2_apps_clk_src.c,
++		.ops = &clk_ops_branch,
++		CLK_INIT(gcc_sdcc2_apps_clk.c),
++	},
++};
++
++static struct branch_clk gcc_sdcc3_ahb_clk = {
++	.cbcr_reg = SDCC3_AHB_CBCR,
++	.has_sibling = 1,
++	.base = &virt_bases[GCC_BASE],
++	.c = {
++		.dbg_name = "gcc_sdcc3_ahb_clk",
++		.ops = &clk_ops_branch,
++		CLK_INIT(gcc_sdcc3_ahb_clk.c),
++	},
++};
++
++static struct branch_clk gcc_sdcc3_apps_clk = {
++	.cbcr_reg = SDCC3_APPS_CBCR,
++	.has_sibling = 0,
++	.base = &virt_bases[GCC_BASE],
++	.c = {
++		.dbg_name = "gcc_sdcc3_apps_clk",
++		.parent = &sdcc3_apps_clk_src.c,
++		.ops = &clk_ops_branch,
++		CLK_INIT(gcc_sdcc3_apps_clk.c),
++	},
++};
++
++static struct branch_clk gcc_usb2a_phy_sleep_clk = {
++	.cbcr_reg = USB2A_PHY_SLEEP_CBCR,
++	.has_sibling = 0,
++	.base = &virt_bases[GCC_BASE],
++	.c = {
++		.dbg_name = "gcc_usb2a_phy_sleep_clk",
++		.ops = &clk_ops_branch,
++		CLK_INIT(gcc_usb2a_phy_sleep_clk.c),
++	},
++};
++
++static struct branch_clk gcc_usb_hs_phy_cfg_ahb_clk = {
++	.cbcr_reg = USB_HS_PHY_CFG_AHB_CBCR,
++	.has_sibling = 1,
++	.base = &virt_bases[GCC_BASE],
++	.c = {
++		.dbg_name = "gcc_usb_hs_phy_cfg_ahb_clk",
++		.ops = &clk_ops_branch,
++		CLK_INIT(gcc_usb_hs_phy_cfg_ahb_clk.c),
++	},
++};
++
++static struct branch_clk gcc_usb_fs_ahb_clk = {
++	.cbcr_reg = USB_FS_AHB_CBCR,
++	.has_sibling = 1,
++	.base = &virt_bases[GCC_BASE],
++	.c = {
++		.dbg_name = "gcc_usb_fs_ahb_clk",
++		.ops = &clk_ops_branch,
++		CLK_INIT(gcc_usb_fs_ahb_clk.c),
++	},
++};
++
++static struct branch_clk gcc_usb_fs_ic_clk = {
++	.cbcr_reg = USB_FS_IC_CBCR,
++	.has_sibling = 0,
++	.base = &virt_bases[GCC_BASE],
++	.c = {
++		.dbg_name = "gcc_usb_fs_ic_clk",
++		.parent = &usb_fs_ic_clk_src.c,
++		.ops = &clk_ops_branch,
++		CLK_INIT(gcc_usb_fs_ic_clk.c),
++	},
++};
++
++static struct branch_clk gcc_usb_fs_system_clk = {
++	.cbcr_reg = USB_FS_SYSTEM_CBCR,
++	.bcr_reg  = USB_FS_BCR,
++	.has_sibling = 0,
++	.base = &virt_bases[GCC_BASE],
++	.c = {
++		.dbg_name = "gcc_usb_fs_system_clk",
++		.parent = &usb_fs_system_clk_src.c,
++		.ops = &clk_ops_branch,
++		CLK_INIT(gcc_usb_fs_system_clk.c),
++	},
++};
++
++static struct branch_clk gcc_usb_hs_ahb_clk = {
++	.cbcr_reg = USB_HS_AHB_CBCR,
++	.has_sibling = 1,
++	.base = &virt_bases[GCC_BASE],
++	.c = {
++		.dbg_name = "gcc_usb_hs_ahb_clk",
++		.ops = &clk_ops_branch,
++		CLK_INIT(gcc_usb_hs_ahb_clk.c),
++	},
++};
++
++static struct branch_clk gcc_usb_hs_system_clk = {
++	.cbcr_reg = USB_HS_SYSTEM_CBCR,
++	.bcr_reg = USB_HS_BCR,
++	.has_sibling = 0,
++	.base = &virt_bases[GCC_BASE],
++	.c = {
++		.dbg_name = "gcc_usb_hs_system_clk",
++		.parent = &usb_hs_system_clk_src.c,
++		.ops = &clk_ops_branch,
++		CLK_INIT(gcc_usb_hs_system_clk.c),
++	},
++};
++
++static struct branch_clk gcc_venus0_ahb_clk = {
++	.cbcr_reg = VENUS0_AHB_CBCR,
++	.has_sibling = 1,
++	.base = &virt_bases[GCC_BASE],
++	.c = {
++		.dbg_name = "gcc_venus0_ahb_clk",
++		.ops = &clk_ops_branch,
++		CLK_INIT(gcc_venus0_ahb_clk.c),
++	},
++};
++
++static struct branch_clk gcc_venus0_axi_clk = {
++	.cbcr_reg = VENUS0_AXI_CBCR,
++	.has_sibling = 0,
++	.base = &virt_bases[GCC_BASE],
++	.c = {
++		.dbg_name = "gcc_venus0_axi_clk",
++		.ops = &clk_ops_branch,
++		CLK_INIT(gcc_venus0_axi_clk.c),
++	},
++};
++
++static struct branch_clk gcc_venus0_core0_vcodec0_clk = {
++	.cbcr_reg = VENUS0_CORE0_VCODEC0_CBCR,
++	.has_sibling = 0,
++	.base = &virt_bases[GCC_BASE],
++	.c = {
++		.dbg_name = "gcc_venus0_core0_vcodec0_clk",
++		.parent = &vcodec0_clk_src.c,
++		.ops = &clk_ops_branch,
++		CLK_INIT(gcc_venus0_core0_vcodec0_clk.c),
++	},
++};
++
++static struct branch_clk gcc_venus0_vcodec0_clk = {
++	.cbcr_reg = VENUS0_VCODEC0_CBCR,
++	.has_sibling = 0,
++	.base = &virt_bases[GCC_BASE],
++	.c = {
++		.dbg_name = "gcc_venus0_vcodec0_clk",
++		.parent = &vcodec0_clk_src.c,
++		.ops = &clk_ops_branch,
++		CLK_INIT(gcc_venus0_vcodec0_clk.c),
++	},
++};
++
++static struct local_vote_clk gcc_apss_ahb_clk = {
++	.cbcr_reg = APSS_AHB_CBCR,
++	.vote_reg = APCS_CLOCK_BRANCH_ENA_VOTE,
++	.en_mask = BIT(14),
++	.base = &virt_bases[GCC_BASE],
++	.c = {
++		.dbg_name = "gcc_apss_ahb_clk",
++		.ops = &clk_ops_vote,
++		CLK_INIT(gcc_apss_ahb_clk.c),
++	},
++};
++
++static struct local_vote_clk gcc_apss_axi_clk = {
++	.cbcr_reg = APSS_AXI_CBCR,
++	.vote_reg = APCS_CLOCK_BRANCH_ENA_VOTE,
++	.en_mask = BIT(13),
++	.base = &virt_bases[GCC_BASE],
++	.c = {
++		.dbg_name = "gcc_apss_axi_clk",
++		.ops = &clk_ops_vote,
++		CLK_INIT(gcc_apss_axi_clk.c),
++	},
++};
++
++static struct local_vote_clk gcc_blsp1_ahb_clk = {
++	.cbcr_reg = BLSP1_AHB_CBCR,
++	.vote_reg = APCS_CLOCK_BRANCH_ENA_VOTE,
++	.en_mask = BIT(10),
++	.base = &virt_bases[GCC_BASE],
++	.c = {
++		.dbg_name = "gcc_blsp1_ahb_clk",
++		.ops = &clk_ops_vote,
++		CLK_INIT(gcc_blsp1_ahb_clk.c),
++	},
++};
++
++
++static struct local_vote_clk gcc_blsp2_ahb_clk = {
++	.cbcr_reg = BLSP2_AHB_CBCR,
++	.vote_reg = APCS_CLOCK_BRANCH_ENA_VOTE,
++	.en_mask = BIT(20),
++	.base = &virt_bases[GCC_BASE],
++	.c = {
++		.dbg_name = "gcc_blsp2_ahb_clk",
++		.ops = &clk_ops_vote,
++		CLK_INIT(gcc_blsp2_ahb_clk.c),
++	},
++};
++
++static struct local_vote_clk gcc_prng_ahb_clk = {
++	.cbcr_reg = PRNG_AHB_CBCR,
++	.vote_reg = APCS_CLOCK_BRANCH_ENA_VOTE,
++	.en_mask = BIT(8),
++	.base = &virt_bases[GCC_BASE],
++	.c = {
++		.dbg_name = "gcc_prng_ahb_clk",
++		.ops = &clk_ops_vote,
++		CLK_INIT(gcc_prng_ahb_clk.c),
++	},
++};
++
++static struct local_vote_clk gcc_boot_rom_ahb_clk = {
++	.cbcr_reg = BOOT_ROM_AHB_CBCR,
++	.vote_reg = APCS_CLOCK_BRANCH_ENA_VOTE,
++	.en_mask = BIT(7),
++	.base = &virt_bases[GCC_BASE],
++	.c = {
++		.dbg_name = "gcc_boot_rom_ahb_clk",
++		.ops = &clk_ops_vote,
++		CLK_INIT(gcc_boot_rom_ahb_clk.c),
++	},
++};
++
++static struct local_vote_clk gcc_crypto_ahb_clk = {
++	.cbcr_reg = CRYPTO_AHB_CBCR,
++	.vote_reg = APCS_CLOCK_BRANCH_ENA_VOTE,
++	.en_mask = BIT(0),
++	.base = &virt_bases[GCC_BASE],
++	.c = {
++		.dbg_name = "gcc_crypto_ahb_clk",
++		.ops = &clk_ops_vote,
++		CLK_INIT(gcc_crypto_ahb_clk.c),
++	},
++};
++
++static struct local_vote_clk gcc_crypto_axi_clk = {
++	.cbcr_reg = CRYPTO_AXI_CBCR,
++	.vote_reg = APCS_CLOCK_BRANCH_ENA_VOTE,
++	.en_mask = BIT(1),
++	.base = &virt_bases[GCC_BASE],
++	.c = {
++		.dbg_name = "gcc_crypto_axi_clk",
++		.ops = &clk_ops_vote,
++		CLK_INIT(gcc_crypto_axi_clk.c),
++	},
++};
++
++static struct local_vote_clk gcc_crypto_clk = {
++	.cbcr_reg = CRYPTO_CBCR,
++	.vote_reg = APCS_CLOCK_BRANCH_ENA_VOTE,
++	.en_mask = BIT(2),
++	.base = &virt_bases[GCC_BASE],
++	.c = {
++		.dbg_name = "gcc_crypto_clk",
++		.parent = &crypto_clk_src.c,
++		.ops = &clk_ops_vote,
++		CLK_INIT(gcc_crypto_clk.c),
++	},
++};
++
++static struct local_vote_clk gcc_cpp_tbu_clk = {
++	.cbcr_reg = CPP_TBU_CBCR,
++	.vote_reg = APCS_SMMU_CLOCK_BRANCH_ENA_VOTE,
++	.en_mask = BIT(14),
++	.base = &virt_bases[GCC_BASE],
++	.c = {
++		.dbg_name = "gcc_cpp_tbu_clk",
++		.ops = &clk_ops_vote,
++		CLK_INIT(gcc_cpp_tbu_clk.c),
++	},
++};
++
++static struct local_vote_clk gcc_gfx_1_tbu_clk = {
++	.cbcr_reg = GFX_1_TBU_CBCR,
++	.vote_reg = APCS_SMMU_CLOCK_BRANCH_ENA_VOTE,
++	.en_mask = BIT(19),
++	.base = &virt_bases[GCC_BASE],
++	.c = {
++		.dbg_name = "gcc_gfx_1_tbu_clk",
++		.ops = &clk_ops_vote,
++		CLK_INIT(gcc_gfx_1_tbu_clk.c),
++	},
++};
++
++static struct local_vote_clk gcc_gfx_tbu_clk = {
++	.cbcr_reg = GFX_TBU_CBCR,
++	.vote_reg = APCS_SMMU_CLOCK_BRANCH_ENA_VOTE,
++	.en_mask = BIT(3),
++	.base = &virt_bases[GCC_BASE],
++	.c = {
++		.dbg_name = "gcc_gfx_tbu_clk",
++		.ops = &clk_ops_vote,
++		CLK_INIT(gcc_gfx_tbu_clk.c),
++	},
++};
++
++static struct local_vote_clk gcc_gfx_tcu_clk = {
++	.cbcr_reg = GFX_TCU_CBCR,
++	.vote_reg = APCS_SMMU_CLOCK_BRANCH_ENA_VOTE,
++	.en_mask = BIT(2),
++	.base = &virt_bases[GCC_BASE],
++	.c = {
++		.dbg_name = "gcc_gfx_tcu_clk",
++		.ops = &clk_ops_vote,
++		CLK_INIT(gcc_gfx_tcu_clk.c),
++	},
++};
++
++static struct local_vote_clk gcc_apss_tcu_clk = {
++	.cbcr_reg = APSS_TCU_CBCR,
++	.vote_reg = APCS_SMMU_CLOCK_BRANCH_ENA_VOTE,
++	.en_mask = BIT(1),
++	.base = &virt_bases[GCC_BASE],
++	.c = {
++		.dbg_name = "gcc_apss_tcu_clk",
++		.ops = &clk_ops_vote,
++		CLK_INIT(gcc_apss_tcu_clk.c),
++	},
++};
++
++static struct local_vote_clk gcc_gtcu_ahb_clk = {
++	.cbcr_reg = GTCU_AHB_CBCR,
++	.vote_reg = APCS_SMMU_CLOCK_BRANCH_ENA_VOTE,
++	.en_mask = BIT(13),
++	.base = &virt_bases[GCC_BASE],
++	.c = {
++		.dbg_name = "gcc_gtcu_ahb_clk",
++		.ops = &clk_ops_vote,
++		CLK_INIT(gcc_gtcu_ahb_clk.c),
++	},
++};
++
++static struct local_vote_clk gcc_jpeg_tbu_clk = {
++	.cbcr_reg = JPEG_TBU_CBCR,
++	.vote_reg = APCS_SMMU_CLOCK_BRANCH_ENA_VOTE,
++	.en_mask = BIT(10),
++	.base = &virt_bases[GCC_BASE],
++	.c = {
++		.dbg_name = "gcc_jpeg_tbu_clk",
++		.ops = &clk_ops_vote,
++		CLK_INIT(gcc_jpeg_tbu_clk.c),
++	},
++};
++
++static struct local_vote_clk gcc_mdp_rt_tbu_clk = {
++	.cbcr_reg = MDP_RT_TBU_CBCR,
++	.vote_reg = APCS_SMMU_CLOCK_BRANCH_ENA_VOTE,
++	.en_mask = BIT(15),
++	.base = &virt_bases[GCC_BASE],
++	.c = {
++		.dbg_name = "gcc_mdp_rt_tbu_clk",
++		.ops = &clk_ops_vote,
++		CLK_INIT(gcc_mdp_rt_tbu_clk.c),
++	},
++};
++
++static struct local_vote_clk gcc_mdp_tbu_clk = {
++	.cbcr_reg = MDP_TBU_CBCR,
++	.vote_reg = APCS_SMMU_CLOCK_BRANCH_ENA_VOTE,
++	.en_mask = BIT(4),
++	.base = &virt_bases[GCC_BASE],
++	.c = {
++		.dbg_name = "gcc_mdp_tbu_clk",
++		.ops = &clk_ops_vote,
++		CLK_INIT(gcc_mdp_tbu_clk.c),
++	},
++};
++
++static struct local_vote_clk gcc_smmu_cfg_clk = {
++	.cbcr_reg = SMMU_CFG_CBCR,
++	.vote_reg = APCS_SMMU_CLOCK_BRANCH_ENA_VOTE,
++	.en_mask = BIT(12),
++	.base = &virt_bases[GCC_BASE],
++	.c = {
++		.dbg_name = "gcc_smmu_cfg_clk",
++		.ops = &clk_ops_vote,
++		CLK_INIT(gcc_smmu_cfg_clk.c),
++	},
++};
++
++static struct local_vote_clk gcc_venus_1_tbu_clk = {
++	.cbcr_reg = VENUS_1_TBU_CBCR,
++	.vote_reg = APCS_SMMU_CLOCK_BRANCH_ENA_VOTE,
++	.en_mask = BIT(20),
++	.base = &virt_bases[GCC_BASE],
++	.c = {
++		.dbg_name = "gcc_venus_1_tbu_clk",
++		.ops = &clk_ops_vote,
++		CLK_INIT(gcc_venus_1_tbu_clk.c),
++	},
++};
++
++static struct local_vote_clk gcc_venus_tbu_clk = {
++	.cbcr_reg = VENUS_TBU_CBCR,
++	.vote_reg = APCS_SMMU_CLOCK_BRANCH_ENA_VOTE,
++	.en_mask = BIT(5),
++	.base = &virt_bases[GCC_BASE],
++	.c = {
++		.dbg_name = "gcc_venus_tbu_clk",
++		.ops = &clk_ops_vote,
++		CLK_INIT(gcc_venus_tbu_clk.c),
++	},
++};
++
++static struct local_vote_clk gcc_vfe1_tbu_clk = {
++	.cbcr_reg = VFE1_TBU_CBCR,
++	.vote_reg = APCS_SMMU_CLOCK_BRANCH_ENA_VOTE,
++	.en_mask = BIT(17),
++	.base = &virt_bases[GCC_BASE],
++	.c = {
++		.dbg_name = "gcc_vfe1_tbu_clk",
++		.ops = &clk_ops_vote,
++		CLK_INIT(gcc_vfe1_tbu_clk.c),
++	},
++};
++
++static struct local_vote_clk gcc_vfe_tbu_clk = {
++	.cbcr_reg = VFE_TBU_CBCR,
++	.vote_reg = APCS_SMMU_CLOCK_BRANCH_ENA_VOTE,
++	.en_mask = BIT(9),
++	.base = &virt_bases[GCC_BASE],
++	.c = {
++		.dbg_name = "gcc_vfe_tbu_clk",
++		.ops = &clk_ops_vote,
++		CLK_INIT(gcc_vfe_tbu_clk.c),
++	},
++};
++
++static struct reset_clk gcc_qusb2_phy_clk = {
++	.reset_reg = QUSB2_PHY_BCR,
++	.base = &virt_bases[GCC_BASE],
++	.c = {
++		.dbg_name = "gcc_qusb2_phy_clk",
++		.ops = &clk_ops_rst,
++		CLK_INIT(gcc_qusb2_phy_clk.c),
++	},
++};
++
++static struct reset_clk gcc_usb2_hs_phy_only_clk = {
++	.reset_reg = USB2_HS_PHY_ONLY_BCR,
++	.base = &virt_bases[GCC_BASE],
++	.c = {
++		.dbg_name = "gcc_usb2_hs_phy_only_clk",
++		.ops = &clk_ops_rst,
++		CLK_INIT(gcc_usb2_hs_phy_only_clk.c),
++	},
++};
++
++static struct clk_ops clk_ops_debug_mux;
++
++static struct measure_clk_data debug_mux_priv = {
++	.cxo = &xo_clk_src.c,
++	.plltest_reg = PLLTEST_PAD_CFG,
++	.plltest_val = 0x51A00,
++	.xo_div4_cbcr = GCC_XO_DIV4_CBCR,
++	.ctl_reg = CLOCK_FRQ_MEASURE_CTL,
++	.status_reg = CLOCK_FRQ_MEASURE_STATUS,
++	.base = &virt_bases[GCC_BASE],
++};
++
++static struct mux_clk gcc_debug_mux = {
++	.priv = &debug_mux_priv,
++	.ops = &mux_reg_ops,
++	.offset = GCC_DEBUG_CLK_CTL,
++	.mask = 0x3FF,
++	.en_offset = GCC_DEBUG_CLK_CTL,
++	.en_mask = BIT(16),
++	.base = &virt_bases[GCC_BASE],
++	MUX_REC_SRC_LIST(
++		&debug_cpu_clk.c,
++	),
++	MUX_SRC_LIST(
++		{ &debug_cpu_clk.c, 0x016A },
++		{ &snoc_clk.c,  0x0000 },
++		{ &pcnoc_clk.c, 0x0008 },
++		{ &bimc_clk.c,  0x0154 },
++		{ &sysmmnoc_clk.c , 0x0001},
++		{ &ipa_clk.c , 0x0200},
++		{ &gcc_gp1_clk.c, 0x0010 },
++		{ &gcc_gp2_clk.c, 0x0011 },
++		{ &gcc_gp3_clk.c, 0x0012 },
++		{ &gcc_bimc_gfx_clk.c, 0x002d },
++		{ &gcc_mss_cfg_ahb_clk.c, 0x0030 },
++		{ &gcc_mss_q6_bimc_axi_clk.c, 0x0031 },
++		{ &gcc_apss_tcu_clk.c, 0x0050 },
++		{ &gcc_mdp_tbu_clk.c, 0x0051 },
++		{ &gcc_gfx_tbu_clk.c, 0x0052 },
++		{ &gcc_gfx_tcu_clk.c, 0x0053 },
++		{ &gcc_venus_tbu_clk.c, 0x0054 },
++		{ &gcc_gtcu_ahb_clk.c, 0x0058 },
++		{ &gcc_vfe_tbu_clk.c, 0x005a },
++		{ &gcc_smmu_cfg_clk.c, 0x005b },
++		{ &gcc_jpeg_tbu_clk.c, 0x005c },
++		{ &gcc_usb_hs_system_clk.c, 0x0060 },
++		{ &gcc_usb_hs_ahb_clk.c, 0x0061 },
++		{ &gcc_usb2a_phy_sleep_clk.c, 0x0063 },
++		{ &gcc_usb_hs_phy_cfg_ahb_clk.c, 0x0064 },
++		{ &gcc_sdcc1_apps_clk.c, 0x0068 },
++		{ &gcc_sdcc1_ahb_clk.c, 0x0069 },
++		{ &gcc_sdcc1_ice_core_clk.c, 0x006a },
++		{ &gcc_sdcc2_apps_clk.c, 0x0070 },
++		{ &gcc_sdcc2_ahb_clk.c, 0x0071 },
++		{ &gcc_blsp1_ahb_clk.c, 0x0088 },
++		{ &gcc_blsp1_qup1_spi_apps_clk.c, 0x008a },
++		{ &gcc_blsp1_qup1_i2c_apps_clk.c, 0x008b },
++		{ &gcc_blsp1_uart1_apps_clk.c, 0x008c },
++		{ &gcc_blsp1_qup2_spi_apps_clk.c, 0x008e },
++		{ &gcc_blsp1_qup2_i2c_apps_clk.c, 0x0090 },
++		{ &gcc_blsp1_uart2_apps_clk.c, 0x0091 },
++		{ &gcc_blsp1_qup3_spi_apps_clk.c, 0x0093 },
++		{ &gcc_blsp1_qup3_i2c_apps_clk.c, 0x0094 },
++		{ &gcc_blsp1_qup4_spi_apps_clk.c, 0x0098 },
++		{ &gcc_blsp1_qup4_i2c_apps_clk.c, 0x0099 },
++		{ &gcc_camss_ahb_clk.c, 0x00a8 },
++		{ &gcc_camss_top_ahb_clk.c, 0x00a9 },
++		{ &gcc_camss_micro_ahb_clk.c, 0x00aa },
++		{ &gcc_camss_gp0_clk.c, 0x00ab },
++		{ &gcc_camss_gp1_clk.c, 0x00ac },
++		{ &gcc_camss_mclk0_clk.c, 0x00ad },
++		{ &gcc_camss_mclk1_clk.c, 0x00ae },
++		{ &gcc_camss_cci_clk.c, 0x00af },
++		{ &gcc_camss_cci_ahb_clk.c, 0x00b0 },
++		{ &gcc_camss_csi0phytimer_clk.c, 0x00b1 },
++		{ &gcc_camss_csi1phytimer_clk.c, 0x00b2 },
++		{ &gcc_camss_jpeg0_clk.c, 0x00b3 },
++		{ &gcc_camss_jpeg_ahb_clk.c, 0x00b4 },
++		{ &gcc_camss_jpeg_axi_clk.c, 0x00b5 },
++		{ &gcc_camss_vfe0_clk.c, 0x00b8 },
++		{ &gcc_camss_cpp_clk.c, 0x00b9 },
++		{ &gcc_camss_cpp_ahb_clk.c, 0x00ba },
++		{ &gcc_camss_vfe_ahb_clk.c, 0x00bb },
++		{ &gcc_camss_vfe_axi_clk.c, 0x00bc },
++		{ &gcc_camss_csi_vfe0_clk.c, 0x00bf },
++		{ &gcc_camss_csi0_clk.c, 0x00c0 },
++		{ &gcc_camss_csi0_ahb_clk.c, 0x00c1 },
++		{ &gcc_camss_csi0phy_clk.c, 0x00c2 },
++		{ &gcc_camss_csi0rdi_clk.c, 0x00c3 },
++		{ &gcc_camss_csi0pix_clk.c, 0x00c4 },
++		{ &gcc_camss_csi1_clk.c, 0x00c5 },
++		{ &gcc_camss_csi1_ahb_clk.c, 0x00c6 },
++		{ &gcc_camss_csi1phy_clk.c, 0x00c7 },
++		{ &gcc_pdm_ahb_clk.c, 0x00d0 },
++		{ &gcc_pdm2_clk.c, 0x00d2 },
++		{ &gcc_prng_ahb_clk.c, 0x00d8 },
++		{ &gcc_camss_csi1rdi_clk.c, 0x00e0 },
++		{ &gcc_camss_csi1pix_clk.c, 0x00e1 },
++		{ &gcc_camss_ispif_ahb_clk.c, 0x00e2 },
++		{ &gcc_camss_csi2_clk.c, 0x00e3 },
++		{ &gcc_camss_csi2_ahb_clk.c, 0x00e4 },
++		{ &gcc_camss_csi2phy_clk.c, 0x00e5 },
++		{ &gcc_camss_csi2rdi_clk.c, 0x00e6 },
++		{ &gcc_camss_csi2pix_clk.c, 0x00e7 },
++		{ &gcc_cpp_tbu_clk.c, 0x00e9 },
++		{ &gcc_camss_vfe1_axi_clk.c, 0x00ea },
++		{ &gcc_camss_vfe1_ahb_clk.c, 0x00eb },
++		{ &gcc_camss_vfe1_clk.c, 0x00ec },
++		{ &gcc_mdp_rt_tbu_clk.c, 0x00ee },
++		{ &gcc_usb_fs_system_clk.c, 0x00f0 },
++		{ &gcc_usb_fs_ahb_clk.c, 0x00f1 },
++		{ &gcc_usb_fs_ic_clk.c, 0x00f4 },
++		{ &gcc_boot_rom_ahb_clk.c, 0x00f8 },
++		{ &gcc_crypto_clk.c, 0x0138 },
++		{ &gcc_crypto_axi_clk.c, 0x0139 },
++		{ &gcc_crypto_ahb_clk.c, 0x013a },
++		{ &gcc_camss_csi_vfe1_clk.c, 0x01b4 },
++		{ &gcc_camss_cpp_axi_clk.c, 0x01b5 },
++		{ &gcc_venus0_core0_vcodec0_clk.c, 0x01b8 },
++		{ &gcc_mdss_pclk1_clk.c, 0x01ba },
++		{ &gcc_mdss_byte1_clk.c, 0x01bb },
++		{ &gcc_mdss_esc1_clk.c, 0x01bc },
++		{ &gcc_camss_mclk2_clk.c, 0x01bd },
++		{ &gcc_oxili_timer_clk.c, 0x01e9 },
++		{ &gcc_oxili_gfx3d_clk.c, 0x01ea },
++		{ &gcc_oxili_ahb_clk.c, 0x01eb },
++		{ &gcc_oxili_aon_clk.c, 0x01ee },
++		{ &gcc_oxili_gmem_clk.c, 0x01f0 },
++		{ &gcc_venus0_vcodec0_clk.c, 0x01f1 },
++		{ &gcc_venus0_axi_clk.c, 0x01f2 },
++		{ &gcc_venus0_ahb_clk.c, 0x01f3 },
++		{ &gcc_mdss_ahb_clk.c, 0x01f6 },
++		{ &gcc_mdss_axi_clk.c, 0x01f7 },
++		{ &gcc_mdss_pclk0_clk.c, 0x01f8 },
++		{ &gcc_mdss_mdp_clk.c, 0x01f9 },
++		{ &gcc_mdss_vsync_clk.c, 0x01fb },
++		{ &gcc_mdss_byte0_clk.c, 0x01fc },
++		{ &gcc_mdss_esc0_clk.c, 0x01fd },
++		{ &gcc_vfe1_tbu_clk.c, 0x0209 },
++		{ &gcc_gfx_1_tbu_clk.c, 0x020b },
++		{ &gcc_venus_1_tbu_clk.c, 0x020c },
++		{ &gcc_rbcpr_gfx_clk.c, 0x0218 },
++		{ &gcc_rbcpr_gfx_ahb_clk.c, 0x0219 },
++		{ &gcc_sdcc3_apps_clk.c, 0x0220 },
++		{ &gcc_sdcc3_ahb_clk.c, 0x0221 },
++		{ &gcc_blsp2_ahb_clk.c, 0x0228 },
++		{ &gcc_blsp2_qup1_spi_apps_clk.c, 0x022a },
++		{ &gcc_blsp2_qup1_i2c_apps_clk.c, 0x022b },
++		{ &gcc_blsp2_uart1_apps_clk.c, 0x022c },
++		{ &gcc_blsp2_qup2_spi_apps_clk.c, 0x022e },
++		{ &gcc_blsp2_qup2_i2c_apps_clk.c, 0x0230 },
++		{ &gcc_blsp2_uart2_apps_clk.c, 0x0231 },
++		{ &gcc_blsp2_qup3_spi_apps_clk.c, 0x0233 },
++		{ &gcc_blsp2_qup3_i2c_apps_clk.c, 0x0234 },
++		{ &gcc_blsp2_qup4_spi_apps_clk.c, 0x0238 },
++		{ &gcc_blsp2_qup4_i2c_apps_clk.c, 0x0239 },
++		{ &gcc_dcc_clk.c, 0x0268 },
++		{ &gcc_aps_0_clk.c, 0x0280 },
++		{ &gcc_aps_1_clk.c, 0x0288 },
++		{ &wcnss_m_clk.c,   0x0198 },
++	),
++	.c = {
++		.dbg_name = "gcc_debug_mux",
++		.ops = &clk_ops_debug_mux,
++		.flags = CLKFLAG_NO_RATE_CACHE | CLKFLAG_MEASURE,
++		CLK_INIT(gcc_debug_mux.c),
++	},
++};
++
++/* Clock lookup */
++static struct clk_lookup msm_clocks_lookup[] = {
++	 CLK_LIST(gpll0_clk_src),
++	 CLK_LIST(gpll0_ao_clk_src),
++	 CLK_LIST(gpll2_clk_src),
++	 CLK_LIST(gpll3_clk_src),
++	 CLK_LIST(gpll4_clk_src),
++	 CLK_LIST(gpll6_clk_src),
++	 CLK_LIST(xo_clk_src),
++	 CLK_LIST(xo_a_clk_src),
++	 CLK_LIST(bimc_clk),
++	 CLK_LIST(bimc_a_clk),
++	 CLK_LIST(ipa_clk),
++	 CLK_LIST(ipa_a_clk),
++	 CLK_LIST(pcnoc_clk),
++	 CLK_LIST(pcnoc_a_clk),
++	 CLK_LIST(qdss_clk),
++	 CLK_LIST(qdss_a_clk),
++	 CLK_LIST(snoc_clk),
++	 CLK_LIST(snoc_a_clk),
++	 CLK_LIST(sysmmnoc_clk),
++	 CLK_LIST(sysmmnoc_a_clk),
++	 CLK_LIST(sysmmnoc_msmbus_clk),
++	 CLK_LIST(sysmmnoc_msmbus_a_clk),
++	 CLK_LIST(bimc_msmbus_clk),
++	 CLK_LIST(bimc_msmbus_a_clk),
++	 CLK_LIST(bimc_usb_clk),
++	 CLK_LIST(bimc_usb_a_clk),
++	 CLK_LIST(pcnoc_keepalive_a_clk),
++	 CLK_LIST(pcnoc_msmbus_clk),
++	 CLK_LIST(pcnoc_msmbus_a_clk),
++	 CLK_LIST(pcnoc_usb_clk),
++	 CLK_LIST(pcnoc_usb_a_clk),
++	 CLK_LIST(snoc_msmbus_clk),
++	 CLK_LIST(snoc_msmbus_a_clk),
++	 CLK_LIST(snoc_usb_clk),
++	 CLK_LIST(snoc_usb_a_clk),
++	 CLK_LIST(xo_lpm_clk),
++	 CLK_LIST(xo_otg_clk),
++	 CLK_LIST(xo_pil_lpass_clk),
++	 CLK_LIST(xo_pil_mss_clk),
++	 CLK_LIST(xo_pil_pronto_clk),
++	 CLK_LIST(xo_wlan_clk),
++
++	 /* XO buffers */
++	 CLK_LIST(bb_clk1),
++	 CLK_LIST(bb_clk2),
++	 CLK_LIST(rf_clk2),
++	 CLK_LIST(div_clk2),
++	 CLK_LIST(bb_clk1_pin),
++	 CLK_LIST(bb_clk2_pin),
++
++	 CLK_LIST(gcc_blsp1_qup1_spi_apps_clk),
++	 CLK_LIST(gcc_blsp1_qup1_i2c_apps_clk),
++	 CLK_LIST(gcc_blsp1_qup2_i2c_apps_clk),
++	 CLK_LIST(gcc_blsp1_qup2_spi_apps_clk),
++	 CLK_LIST(gcc_blsp1_qup3_i2c_apps_clk),
++	 CLK_LIST(gcc_blsp1_qup3_spi_apps_clk),
++	 CLK_LIST(gcc_blsp1_qup4_i2c_apps_clk),
++	 CLK_LIST(gcc_blsp1_qup4_spi_apps_clk),
++	 CLK_LIST(gcc_blsp1_uart1_apps_clk),
++	 CLK_LIST(gcc_blsp1_uart2_apps_clk),
++	 CLK_LIST(gcc_blsp2_qup1_i2c_apps_clk),
++	 CLK_LIST(gcc_blsp2_qup1_spi_apps_clk),
++	 CLK_LIST(gcc_blsp2_qup2_i2c_apps_clk),
++	 CLK_LIST(gcc_blsp2_qup2_spi_apps_clk),
++	 CLK_LIST(gcc_blsp2_qup3_i2c_apps_clk),
++	 CLK_LIST(gcc_blsp2_qup3_spi_apps_clk),
++	 CLK_LIST(gcc_blsp2_qup4_i2c_apps_clk),
++	 CLK_LIST(gcc_blsp2_qup4_spi_apps_clk),
++	 CLK_LIST(gcc_blsp2_uart1_apps_clk),
++	 CLK_LIST(gcc_blsp2_uart2_apps_clk),
++	 CLK_LIST(gcc_camss_cci_ahb_clk),
++	 CLK_LIST(gcc_camss_cci_clk),
++	 CLK_LIST(gcc_camss_cpp_ahb_clk),
++	 CLK_LIST(gcc_camss_cpp_axi_clk),
++	 CLK_LIST(gcc_camss_cpp_clk),
++	 CLK_LIST(gcc_camss_csi0_ahb_clk),
++	 CLK_LIST(gcc_camss_csi0_clk),
++	 CLK_LIST(gcc_camss_csi0phy_clk),
++	 CLK_LIST(gcc_camss_csi0pix_clk),
++	 CLK_LIST(gcc_camss_csi0rdi_clk),
++	 CLK_LIST(gcc_camss_csi1_ahb_clk),
++	 CLK_LIST(gcc_camss_csi1_clk),
++	 CLK_LIST(gcc_camss_csi1phy_clk),
++	 CLK_LIST(gcc_camss_csi1pix_clk),
++	 CLK_LIST(gcc_camss_csi1rdi_clk),
++	 CLK_LIST(gcc_camss_csi2_ahb_clk),
++	 CLK_LIST(gcc_camss_csi2_clk),
++	 CLK_LIST(gcc_camss_csi2phy_clk),
++	 CLK_LIST(gcc_camss_csi2pix_clk),
++	 CLK_LIST(gcc_camss_csi2rdi_clk),
++	 CLK_LIST(gcc_camss_csi_vfe0_clk),
++	 CLK_LIST(gcc_camss_csi_vfe1_clk),
++	 CLK_LIST(gcc_camss_gp0_clk),
++	 CLK_LIST(gcc_camss_gp1_clk),
++	 CLK_LIST(gcc_camss_ispif_ahb_clk),
++	 CLK_LIST(gcc_camss_jpeg0_clk),
++	 CLK_LIST(gcc_camss_jpeg_ahb_clk),
++	 CLK_LIST(gcc_camss_jpeg_axi_clk),
++	 CLK_LIST(gcc_camss_mclk0_clk),
++	 CLK_LIST(gcc_camss_mclk1_clk),
++	 CLK_LIST(gcc_camss_mclk2_clk),
++	 CLK_LIST(gcc_camss_micro_ahb_clk),
++	 CLK_LIST(gcc_camss_csi0phytimer_clk),
++	 CLK_LIST(gcc_camss_csi1phytimer_clk),
++	 CLK_LIST(gcc_camss_ahb_clk),
++	 CLK_LIST(gcc_camss_top_ahb_clk),
++	 CLK_LIST(gcc_camss_vfe0_clk),
++	 CLK_LIST(gcc_camss_vfe_ahb_clk),
++	 CLK_LIST(gcc_camss_vfe_axi_clk),
++	 CLK_LIST(gcc_camss_vfe1_ahb_clk),
++	 CLK_LIST(gcc_camss_vfe1_axi_clk),
++	 CLK_LIST(gcc_camss_vfe1_clk),
++	 CLK_LIST(gcc_dcc_clk),
++	 CLK_LIST(gcc_gp1_clk),
++	 CLK_LIST(gcc_gp2_clk),
++	 CLK_LIST(gcc_gp3_clk),
++	 CLK_LIST(gcc_mdss_ahb_clk),
++	 CLK_LIST(gcc_mdss_axi_clk),
++	 CLK_LIST(gcc_mdss_esc0_clk),
++	 CLK_LIST(gcc_mdss_esc1_clk),
++	 CLK_LIST(gcc_mdss_mdp_clk),
++	 CLK_LIST(gcc_mdss_vsync_clk),
++	 CLK_LIST(gcc_mss_cfg_ahb_clk),
++	 CLK_LIST(gcc_mss_q6_bimc_axi_clk),
++	 CLK_LIST(gcc_pdm2_clk),
++	 CLK_LIST(gcc_prng_ahb_clk),
++	 CLK_LIST(gcc_pdm_ahb_clk),
++	 CLK_LIST(gcc_rbcpr_gfx_ahb_clk),
++	 CLK_LIST(gcc_rbcpr_gfx_clk),
++	 CLK_LIST(gcc_sdcc1_ahb_clk),
++	 CLK_LIST(gcc_sdcc1_apps_clk),
++	 CLK_LIST(gcc_sdcc1_ice_core_clk),
++	 CLK_LIST(gcc_sdcc2_ahb_clk),
++	 CLK_LIST(gcc_sdcc2_apps_clk),
++	 CLK_LIST(gcc_sdcc3_ahb_clk),
++	 CLK_LIST(gcc_sdcc3_apps_clk),
++	 CLK_LIST(gcc_usb2a_phy_sleep_clk),
++	 CLK_LIST(gcc_usb_hs_phy_cfg_ahb_clk),
++	 CLK_LIST(gcc_usb_fs_ahb_clk),
++	 CLK_LIST(gcc_usb_fs_ic_clk),
++	 CLK_LIST(gcc_usb_fs_system_clk),
++	 CLK_LIST(gcc_usb_hs_ahb_clk),
++	 CLK_LIST(gcc_usb_hs_system_clk),
++	 CLK_LIST(gcc_venus0_ahb_clk),
++	 CLK_LIST(gcc_venus0_axi_clk),
++	 CLK_LIST(gcc_venus0_core0_vcodec0_clk),
++	 CLK_LIST(gcc_venus0_vcodec0_clk),
++	 CLK_LIST(gcc_apss_ahb_clk),
++	 CLK_LIST(gcc_apss_axi_clk),
++	 CLK_LIST(gcc_blsp1_ahb_clk),
++	 CLK_LIST(gcc_blsp2_ahb_clk),
++	 CLK_LIST(gcc_boot_rom_ahb_clk),
++	 CLK_LIST(gcc_crypto_ahb_clk),
++	 CLK_LIST(gcc_crypto_axi_clk),
++	 CLK_LIST(gcc_crypto_clk),
++	 CLK_LIST(gcc_cpp_tbu_clk),
++	 CLK_LIST(gcc_apss_tcu_clk),
++	 CLK_LIST(gcc_jpeg_tbu_clk),
++	 CLK_LIST(gcc_mdp_rt_tbu_clk),
++	 CLK_LIST(gcc_mdp_tbu_clk),
++	 CLK_LIST(gcc_smmu_cfg_clk),
++	 CLK_LIST(gcc_venus_1_tbu_clk),
++	 CLK_LIST(gcc_venus_tbu_clk),
++	 CLK_LIST(gcc_vfe1_tbu_clk),
++	 CLK_LIST(gcc_vfe_tbu_clk),
++	 CLK_LIST(gcc_aps_0_clk),
++	 CLK_LIST(gcc_aps_1_clk),
++	 CLK_LIST(aps_0_clk_src),
++	 CLK_LIST(aps_1_clk_src),
++	 CLK_LIST(apss_ahb_clk_src),
++	 CLK_LIST(blsp1_qup1_i2c_apps_clk_src),
++	 CLK_LIST(blsp1_qup1_spi_apps_clk_src),
++	 CLK_LIST(blsp1_qup2_i2c_apps_clk_src),
++	 CLK_LIST(blsp1_qup2_spi_apps_clk_src),
++	 CLK_LIST(blsp1_qup3_i2c_apps_clk_src),
++	 CLK_LIST(blsp1_qup3_spi_apps_clk_src),
++	 CLK_LIST(blsp1_qup4_i2c_apps_clk_src),
++	 CLK_LIST(blsp1_qup4_spi_apps_clk_src),
++	 CLK_LIST(blsp1_uart1_apps_clk_src),
++	 CLK_LIST(blsp1_uart2_apps_clk_src),
++	 CLK_LIST(blsp2_qup1_i2c_apps_clk_src),
++	 CLK_LIST(blsp2_qup1_spi_apps_clk_src),
++	 CLK_LIST(blsp2_qup2_i2c_apps_clk_src),
++	 CLK_LIST(blsp2_qup2_spi_apps_clk_src),
++	 CLK_LIST(blsp2_qup3_i2c_apps_clk_src),
++	 CLK_LIST(blsp2_qup3_spi_apps_clk_src),
++	 CLK_LIST(blsp2_qup4_i2c_apps_clk_src),
++	 CLK_LIST(blsp2_qup4_spi_apps_clk_src),
++	 CLK_LIST(blsp2_uart1_apps_clk_src),
++	 CLK_LIST(blsp2_uart2_apps_clk_src),
++	 CLK_LIST(cci_clk_src),
++	 CLK_LIST(cpp_clk_src),
++	 CLK_LIST(csi0_clk_src),
++	 CLK_LIST(csi1_clk_src),
++	 CLK_LIST(csi2_clk_src),
++	 CLK_LIST(camss_gp0_clk_src),
++	 CLK_LIST(camss_gp1_clk_src),
++	 CLK_LIST(jpeg0_clk_src),
++	 CLK_LIST(mclk0_clk_src),
++	 CLK_LIST(mclk1_clk_src),
++	 CLK_LIST(mclk2_clk_src),
++	 CLK_LIST(csi0phytimer_clk_src),
++	 CLK_LIST(csi1phytimer_clk_src),
++	 CLK_LIST(camss_top_ahb_clk_src),
++	 CLK_LIST(vfe0_clk_src),
++	 CLK_LIST(vfe1_clk_src),
++	 CLK_LIST(crypto_clk_src),
++	 CLK_LIST(gp1_clk_src),
++	 CLK_LIST(gp2_clk_src),
++	 CLK_LIST(gp3_clk_src),
++	 CLK_LIST(esc0_clk_src),
++	 CLK_LIST(esc1_clk_src),
++	 CLK_LIST(mdp_clk_src),
++	 CLK_LIST(vsync_clk_src),
++	 CLK_LIST(pdm2_clk_src),
++	 CLK_LIST(rbcpr_gfx_clk_src),
++	 CLK_LIST(sdcc1_apps_clk_src),
++	 CLK_LIST(sdcc1_ice_core_clk_src),
++	 CLK_LIST(sdcc2_apps_clk_src),
++	 CLK_LIST(sdcc3_apps_clk_src),
++	 CLK_LIST(usb_fs_ic_clk_src),
++	 CLK_LIST(usb_fs_system_clk_src),
++	 CLK_LIST(usb_hs_system_clk_src),
++	 CLK_LIST(vcodec0_clk_src),
++	 CLK_LIST(gcc_qusb2_phy_clk),
++	 CLK_LIST(gcc_usb2_hs_phy_only_clk),
++	 CLK_LIST(wcnss_m_clk),
++};
++
++static int msm_gcc_probe(struct platform_device *pdev)
++{
++	struct resource *res;
++	int ret;
++	u32 regval;
++	bool compat_bin = false;
++
++	ret = vote_bimc(&bimc_clk, INT_MAX);
++	if (ret < 0)
++		return ret;
++
++	compat_bin = of_device_is_compatible(pdev->dev.of_node,
++						"qcom,gcc-8976-v1");
++
++	res = platform_get_resource_byname(pdev, IORESOURCE_MEM, "cc_base");
++	if (!res) {
++		dev_err(&pdev->dev, "Register base not defined\n");
++		return -ENOMEM;
++	}
++
++	virt_bases[GCC_BASE] = devm_ioremap(&pdev->dev, res->start,
++							resource_size(res));
++	if (!virt_bases[GCC_BASE]) {
++		dev_err(&pdev->dev, "Failed to ioremap CC registers\n");
++		return -ENOMEM;
++	}
++
++	vdd_dig.regulator[0] = devm_regulator_get(&pdev->dev, "vdd_dig");
++	if (IS_ERR(vdd_dig.regulator[0])) {
++		if (!(PTR_ERR(vdd_dig.regulator[0]) == -EPROBE_DEFER))
++			dev_err(&pdev->dev,
++					"Unable to get vdd_dig regulator!!!\n");
++		return PTR_ERR(vdd_dig.regulator[0]);
++	}
++
++	 /*Vote for GPLL0 to turn on. Needed by acpuclock. */
++	regval = readl_relaxed(GCC_REG_BASE(APCS_GPLL_ENA_VOTE));
++	regval |= BIT(0);
++	writel_relaxed(regval, GCC_REG_BASE(APCS_GPLL_ENA_VOTE));
++
++	if (compat_bin)
++		sdcc1_apps_clk_src.freq_tbl = ftbl_sdcc1_v1_apps_clk_src;
++
++	ret = of_msm_clock_register(pdev->dev.of_node,
++				msm_clocks_lookup,
++				ARRAY_SIZE(msm_clocks_lookup));
++	if (ret)
++		return ret;
++
++	ret = enable_rpm_scaling();
++	if (ret < 0) {
++		dev_err(&pdev->dev, "rpm scaling failed to enable %d\n", ret);
++		return ret;
++	}
++
++	clk_set_rate(&apss_ahb_clk_src.c, 19200000);
++	clk_prepare_enable(&apss_ahb_clk_src.c);
++
++	/*
++	 * Hold an active set vote for PCNOC AHB source. Sleep set
++	 * vote is 0.
++	 */
++	clk_set_rate(&pcnoc_keepalive_a_clk.c, 19200000);
++	clk_prepare_enable(&pcnoc_keepalive_a_clk.c);
++
++	clk_prepare_enable(&xo_a_clk_src.c);
++
++	/* Configure Sleep and Wakeup cycles for GMEM clock */
++	regval = readl_relaxed(GCC_REG_BASE(OXILI_GMEM_CBCR));
++	regval ^= 0xFF0;
++	regval |= CLKFLAG_WAKEUP_CYCLES << 8;
++	regval |= CLKFLAG_SLEEP_CYCLES << 4;
++	writel_relaxed(regval, GCC_REG_BASE(OXILI_GMEM_CBCR));
++
++	configure_sr_hpm_lp_pll(&gpll3_config, &gpll3_regs, 1);
++
++	/* Enable AUX2 clock for APSS */
++	regval = readl_relaxed(GCC_REG_BASE(APSS_MISC));
++	regval |= BIT(2);
++	writel_relaxed(regval, GCC_REG_BASE(APSS_MISC));
++
++	dev_info(&pdev->dev, "Registered GCC clocks\n");
++
++	return 0;
++}
++
++static struct of_device_id msm_clock_gcc_match_table[] = {
++	{ .compatible = "qcom,gcc-8976" },
++	{ .compatible = "qcom,gcc-8976-v1" },
++	{},
++};
++
++static struct platform_driver msm_clock_gcc_driver = {
++	.probe = msm_gcc_probe,
++	.driver = {
++		.name = "qcom,gcc-8976",
++		.of_match_table = msm_clock_gcc_match_table,
++		.owner = THIS_MODULE,
++	},
++};
++
++static int __init msm_gcc_init(void)
++{
++	return platform_driver_register(&msm_clock_gcc_driver);
++}
++arch_initcall(msm_gcc_init);
++
++static struct clk_lookup msm_clocks_measure[] = {
++	CLK_LOOKUP_OF("measure", gcc_debug_mux, "debug"),
++	CLK_LIST(debug_cpu_clk),
++};
++
++static int msm_clock_debug_probe(struct platform_device *pdev)
++{
++	int ret;
++
++	clk_ops_debug_mux = clk_ops_gen_mux;
++	clk_ops_debug_mux.get_rate = measure_get_rate;
++
++	debug_cpu_clk.c.parent = devm_clk_get(&pdev->dev, "debug_cpu_clk");
++	if (IS_ERR(debug_cpu_clk.c.parent)) {
++		dev_err(&pdev->dev, "Failed to get CPU debug Mux\n");
++		return PTR_ERR(debug_cpu_clk.c.parent);
++	}
++
++	ret =  of_msm_clock_register(pdev->dev.of_node, msm_clocks_measure,
++					ARRAY_SIZE(msm_clocks_measure));
++	if (ret) {
++		dev_err(&pdev->dev, "Failed to register debug Mux\n");
++		return ret;
++	}
++
++	dev_info(&pdev->dev, "Registered Debug Mux successfully\n");
++	return ret;
++}
++
++static struct of_device_id msm_clock_debug_match_table[] = {
++	{ .compatible = "qcom,cc-debug-8976" },
++	{}
++};
++
++static struct platform_driver msm_clock_debug_driver = {
++	.probe = msm_clock_debug_probe,
++	.driver = {
++		.name = "qcom,cc-debug-8976",
++		.of_match_table = msm_clock_debug_match_table,
++		.owner = THIS_MODULE,
++	},
++};
++
++static int __init msm_clock_debug_init(void)
++{
++	return platform_driver_register(&msm_clock_debug_driver);
++}
++late_initcall(msm_clock_debug_init);
++
++/* MDSS DSI_PHY_PLL */
++static struct clk_lookup msm_clocks_gcc_mdss[] = {
++	CLK_LIST(ext_byte0_clk_src),
++	CLK_LIST(ext_byte1_clk_src),
++	CLK_LIST(ext_pclk0_clk_src),
++	CLK_LIST(ext_pclk1_clk_src),
++	CLK_LIST(byte0_clk_src),
++	CLK_LIST(byte1_clk_src),
++	CLK_LIST(pclk0_clk_src),
++	CLK_LIST(pclk1_clk_src),
++	CLK_LIST(gcc_mdss_pclk0_clk),
++	CLK_LIST(gcc_mdss_pclk1_clk),
++	CLK_LIST(gcc_mdss_byte0_clk),
++	CLK_LIST(gcc_mdss_byte1_clk),
++};
++
++static int msm_gcc_mdss_probe(struct platform_device *pdev)
++{
++	int ret = 0;
++	struct clk *curr_p;
++	struct resource *res;
++	bool compat_bin = false;
++
++	compat_bin = of_device_is_compatible(pdev->dev.of_node,
++						"qcom,gcc-mdss-8976-v1");
++
++	res = platform_get_resource_byname(pdev, IORESOURCE_MEM, "cc_base");
++	if (!res) {
++		dev_err(&pdev->dev, "Register base not defined\n");
++		return -ENOMEM;
++	}
++
++	virt_bases[MDSS_BASE] = devm_ioremap(&pdev->dev, res->start,
++						resource_size(res));
++	if (!virt_bases[MDSS_BASE]) {
++		dev_err(&pdev->dev, "Failed to ioremap CC registers\n");
++		return -ENOMEM;
++	}
++
++	if (compat_bin) {
++		pclk1_clk_src.freq_tbl = ftbl_pclk1_v1_clk_src;
++		byte1_clk_src.freq_tbl = ftbl_byte1_v1_clk_src;
++	}
++
++	curr_p = ext_pclk0_clk_src.c.parent = devm_clk_get(&pdev->dev,
++								"pclk0_src");
++	if (IS_ERR(curr_p)) {
++		dev_err(&pdev->dev, "Failed to get pclk0 source.\n");
++		return PTR_ERR(curr_p);
++	}
++
++	curr_p = ext_pclk1_clk_src.c.parent = devm_clk_get(&pdev->dev,
++								"pclk1_src");
++	if (IS_ERR(curr_p)) {
++		dev_err(&pdev->dev, "Failed to get pclk1 source.\n");
++		ret = PTR_ERR(curr_p);
++		goto pclk1_fail;
++	}
++
++	curr_p = ext_byte0_clk_src.c.parent = devm_clk_get(&pdev->dev,
++								"byte0_src");
++	if (IS_ERR(curr_p)) {
++		dev_err(&pdev->dev, "Failed to get byte0 source.\n");
++		ret = PTR_ERR(curr_p);
++		goto byte0_fail;
++	}
++
++	curr_p = ext_byte1_clk_src.c.parent = devm_clk_get(&pdev->dev,
++								"byte1_src");
++	if (IS_ERR(curr_p)) {
++		dev_err(&pdev->dev, "Failed to get byte1 source.\n");
++		ret = PTR_ERR(curr_p);
++		goto byte1_fail;
++	}
++
++	ext_pclk0_clk_src.c.flags = CLKFLAG_NO_RATE_CACHE;
++	ext_pclk1_clk_src.c.flags = CLKFLAG_NO_RATE_CACHE;
++	ext_byte0_clk_src.c.flags = CLKFLAG_NO_RATE_CACHE;
++	ext_byte1_clk_src.c.flags = CLKFLAG_NO_RATE_CACHE;
++
++	ret = of_msm_clock_register(pdev->dev.of_node, msm_clocks_gcc_mdss,
++					ARRAY_SIZE(msm_clocks_gcc_mdss));
++	if (ret)
++		goto fail;
++
++	dev_info(&pdev->dev, "Registered GCC MDSS clocks.\n");
++
++	return ret;
++fail:
++	devm_clk_put(&pdev->dev, ext_byte1_clk_src.c.parent);
++byte1_fail:
++	devm_clk_put(&pdev->dev, ext_byte0_clk_src.c.parent);
++byte0_fail:
++	devm_clk_put(&pdev->dev, ext_pclk1_clk_src.c.parent);
++pclk1_fail:
++	devm_clk_put(&pdev->dev, ext_pclk0_clk_src.c.parent);
++	return ret;
++}
++
++static struct of_device_id msm_clock_mdss_match_table[] = {
++	{ .compatible = "qcom,gcc-mdss-8976" },
++	{ .compatible = "qcom,gcc-mdss-8976-v1" },
++	{}
++};
++
++static struct platform_driver msm_clock_gcc_mdss_driver = {
++	.probe = msm_gcc_mdss_probe,
++	.driver = {
++		.name = "gcc-mdss-8976",
++		.of_match_table = msm_clock_mdss_match_table,
++		.owner = THIS_MODULE,
++	},
++};
++
++static int __init msm_gcc_mdss_init(void)
++{
++	return platform_driver_register(&msm_clock_gcc_mdss_driver);
++}
++fs_initcall_sync(msm_gcc_mdss_init);
++
++/* GFX Clocks */
++static struct clk_lookup msm_clocks_gcc_gfx[] = {
++	CLK_LIST(gfx3d_clk_src),
++	CLK_LIST(gcc_oxili_gfx3d_clk),
++	CLK_LIST(gcc_bimc_gfx_clk),
++	CLK_LIST(gcc_oxili_ahb_clk),
++	CLK_LIST(gcc_oxili_aon_clk),
++	CLK_LIST(gcc_oxili_gmem_clk),
++	CLK_LIST(gcc_oxili_timer_clk),
++	CLK_LIST(gcc_gfx_1_tbu_clk),
++	CLK_LIST(gcc_gfx_tbu_clk),
++	CLK_LIST(gcc_gfx_tcu_clk),
++	CLK_LIST(gcc_gtcu_ahb_clk),
++};
++
++static int of_get_fmax_vdd_class(struct platform_device *pdev, struct clk *c,
++								char *prop_name)
++{
++	struct device_node *of = pdev->dev.of_node;
++	int prop_len, i;
++	struct clk_vdd_class *vdd = c->vdd_class;
++	u32 *array;
++
++	if (!of_find_property(of, prop_name, &prop_len)) {
++		dev_err(&pdev->dev, "missing %s\n", prop_name);
++		return -EINVAL;
++	}
++
++	prop_len /= sizeof(u32);
++	if (prop_len % 2) {
++		dev_err(&pdev->dev, "bad length %d\n", prop_len);
++		return -EINVAL;
++	}
++
++	prop_len /= 2;
++	vdd->level_votes = devm_kzalloc(&pdev->dev,
++				prop_len * sizeof(*vdd->level_votes),
++					GFP_KERNEL);
++	if (!vdd->level_votes)
++		return -ENOMEM;
++
++	vdd->vdd_uv = devm_kzalloc(&pdev->dev, prop_len * sizeof(int),
++					GFP_KERNEL);
++	if (!vdd->vdd_uv)
++		return -ENOMEM;
++
++	c->fmax = devm_kzalloc(&pdev->dev, prop_len * sizeof(unsigned long),
++					GFP_KERNEL);
++	if (!c->fmax)
++		return -ENOMEM;
++
++	array = devm_kzalloc(&pdev->dev,
++			prop_len * sizeof(u32) * 2, GFP_KERNEL);
++	if (!array)
++		return -ENOMEM;
++
++	of_property_read_u32_array(of, prop_name, array, prop_len * 2);
++	for (i = 0; i < prop_len; i++) {
++		c->fmax[i] = array[2 * i];
++		vdd->vdd_uv[i] = array[2 * i + 1];
++	}
++
++	devm_kfree(&pdev->dev, array);
++	vdd->num_levels = prop_len;
++	vdd->cur_level = prop_len;
++	c->num_fmax = prop_len;
++
++	return 0;
++}
++
++static void print_opp_table(struct device *dev)
++{
++	struct clk *gpu_clk = &gfx3d_clk_src.c;
++	struct dev_pm_opp *opp;
++	int i;
++
++	pr_debug("OPP table for GPU core clock:\n");
++	for (i = 1; i < gpu_clk->num_fmax; i++) {
++		if (!gpu_clk->fmax[i])
++			continue;
++		opp = dev_pm_opp_find_freq_exact(dev, gpu_clk->fmax[i], true);
++		pr_info("clock-gpu: OPP voltage for %lu Hz: %ld uV\n",
++			gpu_clk->fmax[i], dev_pm_opp_get_voltage(opp));
++	}
++}
++
++static void populate_gpu_opp_table(struct platform_device *pdev)
++{
++	struct device_node *of = pdev->dev.of_node;
++	struct platform_device *gpu_dev;
++	struct device_node *gpu_node;
++	struct clk *gpu_clk = &gfx3d_clk_src.c;
++	int i, ret, level;
++	unsigned long rate = 0;
++
++	gpu_node = of_parse_phandle(of, "gpu_handle", 0);
++	if (!gpu_node) {
++		pr_err("clock-gpu: %s: Unable to get device_node pointer for GPU\n",
++							__func__);
++		return;
++	}
++
++	gpu_dev = of_find_device_by_node(gpu_node);
++	if (!gpu_dev) {
++		pr_err("clock-gpu: %s: Unable to find platform_device node for GPU\n",
++							__func__);
++		return;
++	}
++
++	for (i = 0; i < gpu_clk->num_fmax; i++) {
++		if (!gpu_clk->fmax[i])
++			continue;
++
++		ret = clk_round_rate(gpu_clk, gpu_clk->fmax[i]);
++		if (ret < 0) {
++			pr_warn("clock-gpu: %s: round_rate failed at %lu - err: %d\n",
++							__func__, rate, ret);
++			return;
++		}
++		rate = ret;
++
++		level = find_vdd_level(gpu_clk, rate);
++		if (level <= 0) {
++			pr_warn("no uv for %lu.\n", rate);
++			return;
++		}
++
++		ret = dev_pm_opp_add(&gpu_dev->dev, rate,
++				gpu_clk->vdd_class->vdd_uv[level]);
++		if (ret) {
++			pr_warn("clock-gpu: %s: couldn't add OPP for %lu - err: %d\n",
++							__func__, rate, ret);
++			return;
++		}
++	}
++
++	print_opp_table(&gpu_dev->dev);
++}
++
++static int msm_gcc_gfx_probe(struct platform_device *pdev)
++{
++	struct resource *res;
++	int ret;
++	u32 regval;
++
++	res = platform_get_resource_byname(pdev, IORESOURCE_MEM, "cc_base");
++	if (!res) {
++		dev_err(&pdev->dev, "Register base not defined\n");
++		return -ENOMEM;
++	}
++
++	virt_bases[GFX_BASE] = devm_ioremap(&pdev->dev, res->start,
++							resource_size(res));
++	if (!virt_bases[GFX_BASE]) {
++		dev_err(&pdev->dev, "Failed to ioremap CC registers\n");
++		return -ENOMEM;
++	}
++
++	vdd_gfx.regulator[0] = devm_regulator_get(&pdev->dev, "vdd_gfx");
++	if (IS_ERR(vdd_gfx.regulator[0])) {
++		if (PTR_ERR(vdd_gfx.regulator[0]) != -EPROBE_DEFER)
++			dev_err(&pdev->dev, "Unable to get vdd_gfx regulator!");
++		return PTR_ERR(vdd_gfx.regulator[0]);
++	}
++
++	ret = of_get_fmax_vdd_class(pdev, &gfx3d_clk_src.c,
++					"qcom,gfxfreq-corner");
++	if (ret) {
++		dev_err(&pdev->dev, "Unable to get gfx freq-corner mapping info\n");
++		return ret;
++	}
++
++	ret = of_msm_clock_register(pdev->dev.of_node, msm_clocks_gcc_gfx,
++				ARRAY_SIZE(msm_clocks_gcc_gfx));
++
++	/* Oxili Ocmem in GX rail: OXILI_GMEM_CLAMP_IO */
++	regval = readl_relaxed(GCC_REG_BASE(GX_DOMAIN_MISC));
++	regval &= ~BIT(0);
++	writel_relaxed(regval, GCC_REG_BASE(GX_DOMAIN_MISC));
++
++	/* Configure Sleep and Wakeup cycles for OXILI clock */
++	regval = readl_relaxed(GCC_REG_BASE(OXILI_GFX3D_CBCR));
++	regval &= ~0xF0;
++	regval |= CLKFLAG_SLEEP_CYCLES << 4;
++	writel_relaxed(regval, GCC_REG_BASE(OXILI_GFX3D_CBCR));
++
++	dev_info(&pdev->dev, "Registered GCC GFX clocks.\n");
++
++	populate_gpu_opp_table(pdev);
++
++	return ret;
++}
++
++static struct of_device_id msm_clock_gfx_match_table[] = {
++	{ .compatible = "qcom,gcc-gfx-8976" },
++	{}
++};
++
++static struct platform_driver msm_clock_gcc_gfx_driver = {
++	.probe = msm_gcc_gfx_probe,
++	.driver = {
++		.name = "gcc-gfx-8976",
++		.of_match_table = msm_clock_gfx_match_table,
++		.owner = THIS_MODULE,
++	},
++};
++
++static int __init msm_gcc_gfx_init(void)
++{
++	return platform_driver_register(&msm_clock_gcc_gfx_driver);
++}
++arch_initcall_sync(msm_gcc_gfx_init);
+diff --git a/drivers/clk/msm/clock-generic.c b/drivers/clk/msm/clock-generic.c
+index b4e6bdd21..f46b7906d 100644
+--- a/drivers/clk/msm/clock-generic.c
++++ b/drivers/clk/msm/clock-generic.c
+@@ -755,7 +755,8 @@ static int safe_parent_init_once(struct clk *c)
+ 
+ 	if (IS_ERR(md->safe_parent))
+ 		return -EINVAL;
+-	if (!md->safe_freq || md->safe_parent)
++	/* Update safe_div and safe_parent if there is a valid new safe_freq */
++	if (!md->safe_freq)
+ 		return 0;
+ 
+ 	rrate = __mux_div_round_rate(c, md->safe_freq, &best_parent,
+@@ -776,9 +777,25 @@ static int mux_div_clk_set_rate(struct clk *c, unsigned long rate)
+ 	struct mux_div_clk *md = to_mux_div_clk(c);
+ 	unsigned long flags, rrate;
+ 	unsigned long new_prate, new_parent_orig_rate;
++	unsigned long old_safe_freq = 0, max_safe_freq = 0;
+ 	struct clk *old_parent, *new_parent;
+ 	u32 new_div, old_div;
+-	int rc;
++	int rc, i;
++
++	if (md->safe_num) {
++		max_safe_freq = max(c->rate, rate);
++
++		for (i = (md->safe_num - 1); i >= 0; i--) {
++			if ((md->safe_freqs[i]) &&
++				(md->safe_freqs[i] < max_safe_freq))
++				break;
++		}
++		/* Move to the new safe frequency */
++		if (i >= 0) {
++			old_safe_freq = md->safe_freq;
++			md->safe_freq = md->safe_freqs[i];
++		}
++	}
+ 
+ 	rc = safe_parent_init_once(c);
+ 	if (rc)
+@@ -827,6 +844,11 @@ static int mux_div_clk_set_rate(struct clk *c, unsigned long rate)
+ 	c->parent = new_parent;
+ 
+ 	__clk_post_reparent(c, old_parent, &flags);
++
++	/* Valid old_safe_freq, move back to the safe_freq value */
++	if (old_safe_freq)
++		md->safe_freq = old_safe_freq;
++
+ 	return 0;
+ 
+ err_set_src_div:
+@@ -840,6 +862,8 @@ static int mux_div_clk_set_rate(struct clk *c, unsigned long rate)
+ 	rc = set_src_div(md, old_parent, old_div);
+ 	WARN(rc, "%s: error changing back to original div (%d) and parent (%s)\n",
+ 		clk_name(c), old_div, clk_name(old_parent));
++	if (old_safe_freq)
++		md->safe_freq = old_safe_freq;
+ 
+ 	return rc;
+ }
+diff --git a/drivers/clk/msm/clock-pll.c b/drivers/clk/msm/clock-pll.c
+index 381c8db9f..1e8ba6ff2 100644
+--- a/drivers/clk/msm/clock-pll.c
++++ b/drivers/clk/msm/clock-pll.c
+@@ -794,7 +794,7 @@ static int variable_rate_pll_set_rate(struct clk *c, unsigned long rate)
+ {
+ 	struct pll_clk *pll = to_pll_clk(c);
+ 	unsigned long flags;
+-	u32 l_val;
++	u32 l_val, regval;
+ 
+ 	if (rate != variable_rate_pll_round_rate(c, rate))
+ 		return -EINVAL;
+@@ -806,6 +806,23 @@ static int variable_rate_pll_set_rate(struct clk *c, unsigned long rate)
+ 	if (c->count && c->ops->disable)
+ 		c->ops->disable(c);
+ 
++	/* Set any vco data if present (MSM8976 SR/HF PLL) */
++	if (pll->data.vco_val) {
++		regval = readl_relaxed(PLL_CONFIG_REG(pll));
++		if ((rate >= pll->data.min_freq) &&
++				(rate <= pll->data.max_freq)) {
++			regval |= pll->data.vco_val;
++			writel_relaxed(pll->data.config_ctl_val,
++					PLL_CFG_CTL_REG(pll));
++		} else {
++			regval &= ~pll->data.vco_val;
++			writel_relaxed(pll->vals.config_ctl_val,
++					PLL_CFG_CTL_REG(pll));
++		}
++
++		writel_relaxed(regval, PLL_CONFIG_REG(pll));
++	}
++
+ 	writel_relaxed(l_val, PLL_L_REG(pll));
+ 
+ 	if (c->count && c->ops->enable)
+@@ -971,6 +988,209 @@ const struct clk_ops clk_ops_variable_rate_pll_hwfsm = {
+ 	.handoff = variable_rate_pll_handoff,
+ };
+ 
++static void __hf_pll_init(struct clk *c)
++{
++	struct pll_clk *pll = to_pll_clk(c);
++	u32 regval;
++
++	regval = readl_relaxed(PLL_CONFIG_REG(pll));
++
++	if (pll->masks.post_div_mask) {
++		regval &= ~pll->masks.post_div_mask;
++		regval |= pll->vals.post_div_masked;
++	}
++
++	if (pll->masks.pre_div_mask) {
++		regval &= ~pll->masks.pre_div_mask;
++		regval |= pll->vals.pre_div_masked;
++	}
++
++	if (pll->masks.vco_mask) {
++		regval &= ~pll->masks.vco_mask;
++		regval |= pll->vals.vco_mode_masked;
++	}
++
++	if (pll->masks.main_output_mask)
++		regval |= pll->masks.main_output_mask;
++
++	if (pll->masks.early_output_mask)
++		regval |= pll->masks.early_output_mask;
++
++	if (pll->vals.enable_mn)
++		regval |= pll->masks.mn_en_mask;
++	else
++		regval &= ~pll->masks.mn_en_mask;
++
++	writel_relaxed(regval, PLL_CONFIG_REG(pll));
++
++	writel_relaxed(pll->vals.config_ctl_val, PLL_CFG_CTL_REG(pll));
++
++	pll->inited = true;
++}
++
++static int hf_pll_clk_enable(struct clk *c)
++{
++	unsigned long flags;
++	struct pll_clk *pll = to_pll_clk(c);
++	int ret = 0, count;
++	u32 mode;
++	u32 lockmask = pll->masks.lock_mask ?: PLL_LOCKED_BIT;
++	u32 status_reg, user_reg, l_reg, m_reg, n_reg, config_reg;
++
++	spin_lock_irqsave(&pll_reg_lock, flags);
++
++	if (unlikely(!to_pll_clk(c)->inited))
++		__hf_pll_init(c);
++
++	/* Remove SPM HW event */
++	spm_event(pll->spm_ctrl.spm_base, pll->spm_ctrl.offset,
++				pll->spm_ctrl.event_bit, false);
++
++	mode = readl_relaxed(PLL_MODE_REG(pll));
++
++	/* Disable PLL bypass mode. */
++	mode |= PLL_BYPASSNL;
++	writel_relaxed(mode, PLL_MODE_REG(pll));
++
++	/*
++	 * H/W requires a 5us delay between disabling the bypass and
++	 * de-asserting the reset. Use 10us to be sure.
++	 */
++	mb();
++	udelay(10);
++
++	/* De-assert active-low PLL reset. */
++	mode |= PLL_RESET_N;
++	writel_relaxed(mode, PLL_MODE_REG(pll));
++
++	/* A 50us delay required before locking the PLL. */
++	mb();
++	udelay(50);
++	/* Wait for pll to lock. */
++	for (count = ENABLE_WAIT_MAX_LOOPS; count > 0; count--) {
++		if (readl_relaxed(PLL_STATUS_REG(pll)) & lockmask) {
++			udelay(1);
++			/*
++			 * Check again to be sure. This is to avoid
++			 * breaking too early if there is a "transient"
++			 * lock.
++			 */
++			if ((readl_relaxed(PLL_STATUS_REG(pll)) & lockmask))
++				break;
++		}
++		udelay(1);
++	}
++
++	if (!(readl_relaxed(PLL_STATUS_REG(pll)) & lockmask)) {
++		mode = readl_relaxed(PLL_MODE_REG(pll));
++		status_reg = readl_relaxed(PLL_STATUS_REG(pll));
++		user_reg = readl_relaxed(PLL_CONFIG_REG(pll));
++		config_reg = readl_relaxed(PLL_CFG_CTL_REG(pll));
++		l_reg = readl_relaxed(PLL_L_REG(pll));
++		m_reg = readl_relaxed(PLL_M_REG(pll));
++		n_reg = readl_relaxed(PLL_N_REG(pll));
++
++		pr_err("PLL %s didn't lock after enabling for L value 0x%x!\n",
++				c->dbg_name, l_reg);
++		pr_err("mode register is 0x%x\n", mode);
++		pr_err("status register is 0x%x\n", status_reg);
++		pr_err("user control register is 0x%x\n", user_reg);
++		pr_err("config control register is 0x%x\n", config_reg);
++		pr_err("L value register is 0x%x\n", l_reg);
++		pr_err("M value register is 0x%x\n", m_reg);
++		pr_err("N value control register is 0x%x\n", n_reg);
++		if (pll->spm_ctrl.spm_base)
++			pr_err("L2 spm_force_event_en 0x%x\n",
++			readl_relaxed(pll->spm_ctrl.spm_base +
++						SPM_FORCE_EVENT));
++		panic("PLL %s didn't lock after enabling it!\n", c->dbg_name);
++	}
++
++	/* Enable PLL output. */
++	mode |= PLL_OUTCTRL;
++	writel_relaxed(mode, PLL_MODE_REG(pll));
++
++	/* Ensure that the write above goes through before returning. */
++	mb();
++
++	spin_unlock_irqrestore(&pll_reg_lock, flags);
++
++	return ret;
++}
++
++static int sr_pll_8976_clk_enable(struct clk *c)
++{
++	u32 mode;
++	int count;
++	unsigned long flags;
++	struct pll_clk *pll = to_pll_clk(c);
++	u32 lockmask = pll->masks.lock_mask ?: PLL_LOCKED_BIT;
++	u32 status_reg, user_reg, l_reg, m_reg, n_reg, config_reg;
++
++	spin_lock_irqsave(&pll_reg_lock, flags);
++
++	if (unlikely(!to_pll_clk(c)->inited))
++		/* PLL initilazation is similar to HF PLL */
++		__hf_pll_init(c);
++
++	/* Remove SPM HW event */
++	spm_event(pll->spm_ctrl.spm_base, pll->spm_ctrl.offset,
++				pll->spm_ctrl.event_bit, false);
++
++	mode = readl_relaxed(PLL_MODE_REG(pll));
++	/* De-assert active-low PLL reset. */
++	mode |= PLL_RESET_N | PLL_BYPASSNL;
++	writel_relaxed(mode, PLL_MODE_REG(pll));
++
++	/* A 100us delay required before locking the PLL */
++	mb();
++	udelay(100);
++
++	/* Wait for the PLL to lock */
++	for (count = ENABLE_WAIT_MAX_LOOPS; count > 0; count--) {
++		if (readl_relaxed(PLL_STATUS_REG(pll)) & lockmask)
++			break;
++		udelay(1);
++	}
++
++
++	if (!(readl_relaxed(PLL_STATUS_REG(pll)) & lockmask)) {
++		mode = readl_relaxed(PLL_MODE_REG(pll));
++		status_reg = readl_relaxed(PLL_STATUS_REG(pll));
++		user_reg = readl_relaxed(PLL_CONFIG_REG(pll));
++		config_reg = readl_relaxed(PLL_CFG_CTL_REG(pll));
++		l_reg = readl_relaxed(PLL_L_REG(pll));
++		m_reg = readl_relaxed(PLL_M_REG(pll));
++		n_reg = readl_relaxed(PLL_N_REG(pll));
++
++		pr_err("PLL %s didn't lock after enabling for L value 0x%x!\n",
++				c->dbg_name, l_reg);
++		pr_err("mode register is 0x%x\n", mode);
++		pr_err("status register is 0x%x\n", status_reg);
++		pr_err("user control register is 0x%x\n", user_reg);
++		pr_err("config control register is 0x%x\n", config_reg);
++		pr_err("L value register is 0x%x\n", l_reg);
++		pr_err("M value register is 0x%x\n", m_reg);
++		pr_err("N value control register is 0x%x\n", n_reg);
++		if (pll->spm_ctrl.spm_base)
++			pr_err("L2 spm_force_event_en 0x%x\n",
++			readl_relaxed(pll->spm_ctrl.spm_base +
++						SPM_FORCE_EVENT));
++		panic("PLL %s didn't lock after enabling it!\n", c->dbg_name);
++	}
++
++	/* Enable PLL output. */
++	mode |= PLL_OUTCTRL;
++	writel_relaxed(mode, PLL_MODE_REG(pll));
++
++	/* Ensure that the write above goes through before returning. */
++	mb();
++
++	spin_unlock_irqrestore(&pll_reg_lock, flags);
++
++	return 0;
++}
++
+ const struct clk_ops clk_ops_variable_rate_pll = {
+ 	.enable = variable_rate_pll_clk_enable,
+ 	.disable = local_pll_clk_disable,
+@@ -980,6 +1200,24 @@ const struct clk_ops clk_ops_variable_rate_pll = {
+ 	.list_registers = variable_rate_pll_list_registers,
+ };
+ 
++const struct clk_ops clk_ops_sr_pll = {
++	.enable = sr_pll_8976_clk_enable,
++	.disable = local_pll_clk_disable,
++	.set_rate = variable_rate_pll_set_rate,
++	.round_rate = variable_rate_pll_round_rate,
++	.handoff = variable_rate_pll_handoff,
++	.list_registers = local_pll_clk_list_registers,
++};
++
++const struct clk_ops clk_ops_hf_pll = {
++	.enable = hf_pll_clk_enable,
++	.disable = local_pll_clk_disable,
++	.set_rate = variable_rate_pll_set_rate,
++	.round_rate = variable_rate_pll_round_rate,
++	.handoff = variable_rate_pll_handoff,
++	.list_registers = local_pll_clk_list_registers,
++};
++
+ static DEFINE_SPINLOCK(soft_vote_lock);
+ 
+ static int pll_acpu_vote_clk_enable(struct clk *c)
+diff --git a/include/dt-bindings/clock/msm-clocks-8976.h b/include/dt-bindings/clock/msm-clocks-8976.h
+new file mode 100644
+index 000000000..cfaaab929
+--- /dev/null
++++ b/include/dt-bindings/clock/msm-clocks-8976.h
+@@ -0,0 +1,322 @@
++/*
++ * Copyright (c) 2015, The Linux Foundation. All rights reserved.
++ *
++ * This program is free software; you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License version 2 and
++ * only version 2 as published by the Free Software Foundation.
++ *
++ * This program is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ * GNU General Public License for more details.
++ */
++
++#ifndef __MSM_CLOCKS_8976_H
++#define __MSM_CLOCKS_8976_H
++
++#define clk_gpll0_clk_src			0x5933b69f
++#define clk_gpll0_ao_clk_src                    0x6b2fb034
++#define clk_gpll2_clk_src			0x7c34503b
++#define clk_gpll3_clk_src			0x5b1eccd5
++#define clk_gpll4_clk_src			0x10525d57
++#define clk_gpll6_clk_src			0x17dceaad
++
++#define clk_bimc_clk				0x4b80bf00
++#define clk_bimc_a_clk				0x4b25668a
++#define clk_ipa_clk				0xfa685cda
++#define clk_ipa_a_clk				0xeeec2919
++#define clk_pcnoc_clk				0xc1296d0f
++#define clk_pcnoc_a_clk				0x9bcffee4
++#define clk_qdss_clk				0x1492202a
++#define clk_qdss_a_clk				0xdd121669
++#define clk_snoc_clk				0x2c341aa0
++#define clk_snoc_a_clk				0x8fcef2af
++#define clk_xo_clk_src				0x23f5649f
++#define clk_xo_a_clk_src			0x2fdd2c7c
++#define clk_bimc_msmbus_clk			0xd212feea
++#define clk_bimc_msmbus_a_clk			0x71d1a499
++#define clk_bimc_usb_a_clk			0xea410834
++#define clk_bimc_usb_clk			0x9bd2b2bf
++#define clk_pcnoc_keepalive_a_clk		0x9464f720
++#define clk_pcnoc_msmbus_clk			0x2b53b688
++#define clk_pcnoc_msmbus_a_clk			0x9753a54f
++#define clk_pcnoc_usb_a_clk			0x11d6a74e
++#define clk_pcnoc_usb_clk			0x57adc448
++#define clk_snoc_msmbus_clk			0xe6900bb6
++#define clk_snoc_msmbus_a_clk			0x5d4683bd
++#define clk_snoc_usb_a_clk			0x34b7821b
++#define clk_snoc_usb_clk			0x29f9d73d
++#define clk_sysmmnoc_clk			0xebb1df78
++#define clk_sysmmnoc_a_clk			0x6ca682a2
++#define clk_sysmmnoc_msmbus_clk			0xd61e5721
++#define clk_sysmmnoc_msmbus_a_clk		0x50600f1b
++#define clk_xo_gcc				0x6ac2a778
++#define clk_xo_lpm_clk				0x2be48257
++#define clk_xo_otg_clk				0x79bca5cc
++#define clk_xo_pil_lpass_clk			0xb72aa4c9
++#define clk_xo_pil_mss_clk			0xe97a8354
++#define clk_xo_pil_pronto_clk			0x89dae6d0
++#define clk_xo_wlan_clk				0x0116b76f
++#define clk_gcc_blsp1_qup2_i2c_apps_clk		0x1076f220
++#define clk_gcc_blsp1_qup1_i2c_apps_clk		0xc303fae9
++#define clk_gcc_blsp1_qup1_spi_apps_clk		0x759a76b0
++#define clk_gcc_blsp1_qup2_spi_apps_clk		0x3e77d48f
++#define clk_gcc_blsp1_qup3_i2c_apps_clk		0x9e25ac82
++#define clk_gcc_blsp1_qup3_spi_apps_clk		0xfb978880
++#define clk_gcc_blsp1_qup4_i2c_apps_clk		0xd7f40f6f
++#define clk_gcc_blsp1_qup4_spi_apps_clk		0x80f8722f
++#define clk_gcc_blsp1_uart1_apps_clk		0xc7c62f90
++#define clk_gcc_blsp1_uart2_apps_clk		0xf8a61c96
++#define clk_gcc_blsp2_qup1_i2c_apps_clk		0x9ace11dd
++#define clk_gcc_blsp2_qup1_spi_apps_clk		0xa32604cc
++#define clk_gcc_blsp2_qup2_i2c_apps_clk		0x1bf9a57e
++#define clk_gcc_blsp2_qup2_spi_apps_clk		0xbf54ca6d
++#define clk_gcc_blsp2_qup3_i2c_apps_clk		0x336d4170
++#define clk_gcc_blsp2_qup3_spi_apps_clk		0xc68509d6
++#define clk_gcc_blsp2_qup4_i2c_apps_clk		0xbd22539d
++#define clk_gcc_blsp2_qup4_spi_apps_clk		0x01a72b93
++#define clk_gcc_blsp2_uart1_apps_clk		0x8c3512ff
++#define clk_gcc_blsp2_uart2_apps_clk		0x1e1965a3
++#define clk_gcc_camss_cci_ahb_clk		0xa81c11ba
++#define clk_gcc_camss_cci_clk			0xb7dd8824
++#define clk_gcc_camss_cpp_ahb_clk		0x4ac95e14
++#define clk_gcc_camss_cpp_axi_clk		0xbbf73861
++#define clk_gcc_camss_cpp_clk			0x7118a0de
++#define clk_gcc_camss_csi0_ahb_clk		0x175d672a
++#define clk_gcc_camss_csi0_clk			0x6b01b3e1
++#define clk_gcc_camss_csi0phy_clk		0x06a41ff7
++#define clk_gcc_camss_csi0pix_clk		0x61a8a930
++#define clk_gcc_camss_csi0rdi_clk		0x7053c7ae
++#define clk_gcc_camss_csi1_ahb_clk		0x2c2dc261
++#define clk_gcc_camss_csi1_clk			0x1aba4a8c
++#define clk_gcc_camss_csi1phy_clk		0x0fd1d1fa
++#define clk_gcc_camss_csi1pix_clk		0x87fc98d8
++#define clk_gcc_camss_csi1rdi_clk		0x6ac996fe
++#define clk_gcc_camss_csi2_ahb_clk		0xf3f25940
++#define clk_gcc_camss_csi2_clk			0xb6857fa2
++#define clk_gcc_camss_csi2phy_clk		0xbeeffbcd
++#define clk_gcc_camss_csi2pix_clk		0xa619561a
++#define clk_gcc_camss_csi2rdi_clk		0x019fd3f1
++#define clk_gcc_camss_csi_vfe0_clk		0xcc73453c
++#define clk_gcc_camss_csi_vfe1_clk		0xb1ef6e8b
++#define clk_gcc_camss_gp0_clk			0xd2bc3892
++#define clk_gcc_camss_gp1_clk			0xe4c013e1
++#define clk_gcc_camss_ispif_ahb_clk		0x3c0a858f
++#define clk_gcc_camss_jpeg0_clk			0x1ed3f032
++#define clk_gcc_camss_jpeg_ahb_clk		0x3bfa7603
++#define clk_gcc_camss_jpeg_axi_clk		0x3e278896
++#define clk_gcc_camss_mclk0_clk			0x80902deb
++#define clk_gcc_camss_mclk1_clk			0x5002d85f
++#define clk_gcc_camss_mclk2_clk			0x222f8fff
++#define clk_gcc_camss_micro_ahb_clk		0xfbbee8cf
++#define clk_gcc_camss_csi0phytimer_clk		0xf8897589
++#define clk_gcc_camss_csi1phytimer_clk		0x4d26438f
++#define clk_gcc_camss_ahb_clk			0x9894b414
++#define clk_gcc_camss_top_ahb_clk		0x4e814a78
++#define clk_gcc_camss_vfe0_clk			0xaaa3cd97
++#define clk_gcc_camss_vfe_ahb_clk		0x4050f47a
++#define clk_gcc_camss_vfe_axi_clk		0x77fe2384
++#define clk_gcc_camss_vfe1_ahb_clk		0x634a738a
++#define clk_gcc_camss_vfe1_axi_clk		0xaf7463b3
++#define clk_gcc_camss_vfe1_clk			0xcaf20d99
++#define clk_gcc_dcc_clk				0xd1000c50
++#define clk_gcc_oxili_gmem_clk			0x5620913a
++#define clk_gcc_gp1_clk				0x057f7b69
++#define clk_gcc_gp2_clk				0x9bf83ffd
++#define clk_gcc_gp3_clk				0xec6539ee
++#define clk_gcc_mdss_ahb_clk			0xbfb92ed3
++#define clk_gcc_mdss_axi_clk			0x668f51de
++#define clk_gcc_mdss_byte0_clk			0x35da7862
++#define clk_gcc_mdss_byte1_clk			0x41f97fd8
++#define clk_gcc_mdss_esc0_clk			0xaec5cb25
++#define clk_gcc_mdss_esc1_clk			0x34653cc7
++#define clk_gcc_mdss_mdp_clk			0x22f3521f
++#define clk_gcc_mdss_pclk0_clk			0xcc5c5c77
++#define clk_gcc_mdss_pclk1_clk			0x9a9c430d
++#define clk_gcc_mdss_vsync_clk			0x32a09f1f
++#define clk_gcc_mss_cfg_ahb_clk			0x111cde81
++#define clk_gcc_mss_q6_bimc_axi_clk		0x67544d62
++#define clk_gcc_bimc_gfx_clk			0x3edd69ad
++#define clk_gcc_oxili_ahb_clk			0xd15c8a00
++#define clk_gcc_oxili_aon_clk			0xae18e54d
++#define clk_gcc_oxili_gfx3d_clk			0x49a51fd9
++#define clk_gcc_oxili_timer_clk			0x1180db06
++#define clk_gcc_pdm2_clk			0x99d55711
++#define clk_gcc_pdm_ahb_clk			0x365664f6
++#define clk_gcc_prng_ahb_clk			0x397e7eaa
++#define clk_gcc_rbcpr_gfx_ahb_clk		0xf2f28a7c
++#define clk_gcc_rbcpr_gfx_clk			0x20c0af83
++#define clk_gcc_sdcc1_ahb_clk			0x691e0caa
++#define clk_gcc_sdcc1_apps_clk			0x9ad6fb96
++#define clk_gcc_sdcc1_ice_core_clk		0x0fd5680a
++#define clk_gcc_sdcc2_ahb_clk			0x23d5727f
++#define clk_gcc_sdcc2_apps_clk			0x861b20ac
++#define clk_gcc_sdcc3_ahb_clk			0x565b2c03
++#define clk_gcc_sdcc3_apps_clk			0x0b27aeac
++#define clk_gcc_usb2a_phy_sleep_clk		0x6caa736f
++#define clk_gcc_usb_hs_phy_cfg_ahb_clk		0xe13808fd
++#define clk_gcc_usb_fs_ahb_clk			0x69283a8e
++#define clk_gcc_usb_fs_ic_clk			0x529442f0
++#define clk_gcc_usb_fs_system_clk		0x21803434
++#define clk_gcc_usb_hs_ahb_clk			0x72ce8032
++#define clk_gcc_usb_hs_system_clk		0xa11972e5
++#define clk_gcc_venus0_ahb_clk			0x08d778c6
++#define clk_gcc_venus0_axi_clk			0xcdf4c8f6
++#define clk_gcc_venus0_core0_vcodec0_clk	0x83a7f549
++#define clk_gcc_venus0_core1_vcodec0_clk	0xa0813de6
++#define clk_gcc_venus0_vcodec0_clk		0xf76a02bb
++#define clk_gcc_apss_ahb_clk			0x2b0d39ff
++#define clk_gcc_apss_axi_clk			0x1d47f4ff
++#define clk_gcc_bimc_apss_axi_clk		0x3d061676
++#define clk_gcc_blsp1_ahb_clk			0x8caa5b4f
++#define clk_gcc_blsp2_ahb_clk			0x8f283c1d
++#define clk_gcc_boot_rom_ahb_clk		0xde2adeb1
++#define clk_gcc_crypto_ahb_clk			0x94de4919
++#define clk_gcc_crypto_axi_clk			0xd4415c9b
++#define clk_gcc_crypto_clk			0x00d390d2
++#define clk_gcc_apss_tcu_clk			0xaf56a329
++#define clk_gcc_cpp_tbu_clk			0xab6f19ab
++#define clk_gcc_gfx_1_tbu_clk			0xe66048ad
++#define clk_gcc_gfx_tbu_clk			0x18bb9a90
++#define clk_gcc_gfx_tcu_clk			0x59505e55
++#define clk_gcc_gtcu_ahb_clk			0xb432168e
++#define clk_gcc_jpeg_tbu_clk			0xcf8fd944
++#define clk_gcc_mdp_rt_tbu_clk			0x51e8fc68
++#define clk_gcc_mdp_tbu_clk			0x82287f76
++#define clk_gcc_smmu_cfg_clk			0x75eaefa5
++#define clk_gcc_venus_1_tbu_clk			0xdd8ee8d0
++#define clk_gcc_venus_tbu_clk			0x7e0b97ce
++#define clk_gcc_vfe1_tbu_clk			0x4888e70f
++#define clk_gcc_vfe_tbu_clk			0x061f2f95
++#define clk_gcc_aps_0_clk			0xf5045b0c
++#define clk_gcc_aps_1_clk			0xfa538119
++#define clk_aps_0_clk_src			0xa6068d64
++#define clk_aps_1_clk_src			0x3eec0ade
++#define clk_apss_ahb_clk_src			0x36f8495f
++#define clk_blsp1_qup1_i2c_apps_clk_src		0x17f78f5e
++#define clk_blsp1_qup1_spi_apps_clk_src		0xf534c4fa
++#define clk_blsp1_qup2_i2c_apps_clk_src		0x8de71c79
++#define clk_blsp1_qup2_spi_apps_clk_src		0x33cf809a
++#define clk_blsp1_qup3_i2c_apps_clk_src		0xf161b902
++#define clk_blsp1_qup3_spi_apps_clk_src		0x5e95683f
++#define clk_blsp1_qup4_i2c_apps_clk_src		0xb2ecce68
++#define clk_blsp1_qup4_spi_apps_clk_src		0xddb5bbdb
++#define clk_blsp1_uart1_apps_clk_src		0xf8146114
++#define clk_blsp1_uart2_apps_clk_src		0xfc9c2f73
++#define clk_blsp2_qup1_i2c_apps_clk_src		0xd6d1e95d
++#define clk_blsp2_qup1_spi_apps_clk_src		0xcc1b8365
++#define clk_blsp2_qup2_i2c_apps_clk_src		0x603b5c51
++#define clk_blsp2_qup2_spi_apps_clk_src		0xd577dc44
++#define clk_blsp2_qup3_i2c_apps_clk_src		0xea82959c
++#define clk_blsp2_qup3_spi_apps_clk_src		0xd04b1e92
++#define clk_blsp2_qup4_i2c_apps_clk_src		0x73dc968c
++#define clk_blsp2_qup4_spi_apps_clk_src		0x25d4a2b1
++#define clk_blsp2_uart1_apps_clk_src		0x562c66dc
++#define clk_blsp2_uart2_apps_clk_src		0xdd448080
++#define clk_cci_clk_src				0x822f3d97
++#define clk_cpp_clk_src				0x8382f56d
++#define clk_csi0_clk_src			0x227e65bc
++#define clk_csi1_clk_src			0x6a2a6c36
++#define clk_csi2_clk_src			0x4113589f
++#define clk_camss_gp0_clk_src			0x43b063e9
++#define clk_camss_gp1_clk_src			0xa3315f1b
++#define clk_jpeg0_clk_src			0x9a0a0ac3
++#define clk_mclk0_clk_src			0x266b3853
++#define clk_mclk1_clk_src			0xa73cad0c
++#define clk_mclk2_clk_src			0x42545468
++#define clk_csi0phytimer_clk_src		0xc8a309be
++#define clk_csi1phytimer_clk_src		0x7c0fe23a
++#define clk_camss_top_ahb_clk_src		0xf92304fb
++#define clk_vfe0_clk_src			0xa0c2bd8f
++#define clk_vfe1_clk_src			0x4e357366
++#define clk_crypto_clk_src			0x37a21414
++#define clk_gp1_clk_src				0xad85b97a
++#define clk_gp2_clk_src				0xfb1f0065
++#define clk_gp3_clk_src				0x63b693d6
++#define clk_byte0_clk_src			0x75cc885b
++#define clk_ext_byte0_clk_src			0xfb32f31e
++#define clk_byte1_clk_src			0x63c2c955
++#define clk_ext_byte1_clk_src			0x585ef6d4
++#define clk_esc0_clk_src			0xb41d7c38
++#define clk_esc1_clk_src			0x3b0afa42
++#define clk_dsi_pll0_byte_clk_src		0x44539836
++#define clk_dsi_pll0_pixel_clk_src		0x5767c287
++#define clk_dsi_pll1_byte_clk_src		0x73e88d02
++#define clk_dsi_pll1_pixel_clk_src		0xce233fcf
++#define clk_mdp_clk_src				0x6dc1f8f1
++#define clk_pclk0_clk_src			0xccac1f35
++#define clk_ext_pclk0_clk_src			0x087c1612
++#define clk_pclk1_clk_src			0x090f68ac
++#define clk_ext_pclk1_clk_src			0x8067c5a3
++#define clk_vsync_clk_src			0xecb43940
++#define clk_gfx3d_clk_src			0x917f76ef
++#define clk_pdm2_clk_src			0x31e494fd
++#define clk_rbcpr_gfx_clk_src			0x37f04b53
++#define clk_sdcc1_apps_clk_src			0xd4975db2
++#define clk_sdcc1_ice_core_clk_src		0xfd6a4301
++#define clk_sdcc2_apps_clk_src			0xfc46c821
++#define clk_sdcc3_apps_clk_src			0xea34c7f4
++#define clk_usb_fs_ic_clk_src			0x85e6f4ec
++#define clk_usb_fs_system_clk_src		0x8f05a38c
++#define clk_usb_hs_system_clk_src		0x28385546
++#define clk_vcodec0_clk_src			0xbc193019
++#define clk_gcc_qusb2_phy_clk			0x996884d5
++#define clk_gcc_usb2_hs_phy_only_clk		0x0047179d
++#define clk_bb_clk1				0xf5304268
++#define clk_bb_clk1_a				0xfa113810
++#define clk_bb_clk1_pin				0x6dd0a779
++#define clk_bb_clk1_a_pin			0x9b637772
++#define clk_bb_clk2				0xfe15cb87
++#define clk_bb_clk2_a				0x59682706
++#define clk_bb_clk2_pin				0x498938e5
++#define clk_bb_clk2_a_pin			0x52513787
++#define clk_rf_clk1				0xaabeea5a
++#define clk_rf_clk1_a				0x72a10cb8
++#define clk_rf_clk1_pin				0x8f463562
++#define clk_rf_clk1_a_pin			0x62549ff6
++#define clk_rf_clk2				0x24a30992
++#define clk_rf_clk2_a				0x944d8bbd
++#define clk_rf_clk2_pin				0xa7c5602a
++#define clk_rf_clk2_a_pin			0x2d75eb4d
++#define clk_div_clk1				0xaa1157a6
++#define clk_div_clk1_a				0x6b943d68
++#define clk_div_clk2				0xd454019f
++#define clk_div_clk2_a				0x4bd7bfa8
++#define clk_ln_bb_clk				0x3ab0b36d
++#define clk_ln_bb_a_clk				0xc7257ea8
++
++
++/* DEBUG */
++#define clk_gcc_debug_mux			0x8121ac15
++#define clk_rpm_debug_mux			0x25cd1f3a
++#define clk_wcnss_m_clk				0x709f430b
++#define clk_a53ssmux_lc				0x71a9377b
++#define clk_a53ssmux_bc				0xb5983c42
++#define clk_a53ssmux_cci			0x15560bd5
++#define clk_cpu_debug_ter_mux                   0xdeda8613
++#define clk_cpu_debug_sec_mux                   0xa90e040c
++#define clk_cpu_debug_pri_mux                   0x61a2945f
++#define clk_debug_cpu_clk                       0x0e696b2b
++
++#define clk_a72ssmux                            0xf093732c
++#define clk_a72_clk                             0x57f8e534
++#define clk_a72ss_hf_pll                        0x05974a72
++#define clk_a72ss_hf_pll_main                   0xed4a4165
++#define clk_a53ssmux                            0xb5983c42
++#define clk_a53_clk                             0x5c9f8836
++#define clk_a53ss_sr_pll                        0x28b4ed76
++#define clk_a53ss_sr_pll_main                   0x88554087
++#define clk_sys_apcsaux_clk_2                   0x29a55d67
++#define clk_sys_apcsaux_clk_3                   0x8984476e
++#define clk_cci_sr_pll                          0x48753198
++#define clk_cci_sr_pll_main                     0xe68e63da
++#define clk_ccissmux                            0x839fb2ef
++#define clk_cci_clk                             0x96854074
++#define clk_apc0_m_clk                          0xce1e9473
++#define clk_apc1_m_clk                          0x990fbaf7
++#define clk_cci_m_clk                           0x252cd4ae
++
++#define clk_audio_ap_clk			0x312ac429
++#define clk_audio_pmi_clk			0xb7ba2274
++
++#endif
+diff --git a/include/dt-bindings/clock/msm-clocks-hwio-8976.h b/include/dt-bindings/clock/msm-clocks-hwio-8976.h
+new file mode 100644
+index 000000000..857332056
+--- /dev/null
++++ b/include/dt-bindings/clock/msm-clocks-hwio-8976.h
+@@ -0,0 +1,430 @@
++/*
++ *  Copyright (c) 2015, The Linux Foundation. All rights reserved.
++ *
++ * This program is free software; you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License version 2 and
++ * only version 2 as published by the Free Software Foundation.
++ *
++ * This program is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ * GNU General Public License for more details.
++ */
++
++#ifndef __MSM_CLOCKS_8976_HWIO_H
++#define __MSM_CLOCKS_8976_HWIO_H
++
++#define GPLL0_MODE				 0x21000
++#define GPLL0_STATUS				 0x2101C
++#define GPLL2_MODE				 0x4A000
++#define GPLL2_STATUS				 0x4A01C
++#define GPLL3_MODE				 0x22000
++#define GPLL3_L_VAL                              0x22004
++#define GPLL3_M_VAL                              0x22008
++#define GPLL3_N_VAL                              0x2200C
++#define GPLL3_USER_CTL                           0x22010
++#define GPLL3_CONFIG_CTL                         0x22018
++#define GPLL3_STATUS				 0x22024
++#define GPLL4_MODE				 0x24000
++#define GPLL4_STATUS				 0x24024
++#define GPLL6_MODE				 0x37000
++#define GPLL6_STATUS				 0x3701C
++#define BIMC_GFX_CBCR				 0x59048
++#define MSS_CFG_AHB_CBCR			 0x49000
++#define MSS_Q6_BIMC_AXI_CBCR			 0x49004
++#define USB_HS_BCR				 0x41000
++#define USB_HS_SYSTEM_CBCR			 0x41004
++#define USB_HS_AHB_CBCR				 0x41008
++#define USB_HS_SYSTEM_CMD_RCGR			 0x41010
++#define USB2A_PHY_SLEEP_CBCR			 0x4102C
++#define USB_FS_BCR				 0x3F000
++#define USB_FS_SYSTEM_CBCR			 0x3F004
++#define USB_FS_AHB_CBCR				 0x3F008
++#define USB_FS_IC_CBCR				 0x3F030
++#define USB_FS_SYSTEM_CMD_RCGR			 0x3F010
++#define USB_FS_IC_CMD_RCGR			 0x3F034
++#define SDCC1_APPS_CMD_RCGR			 0x42004
++#define SDCC1_APPS_CBCR				 0x42018
++#define SDCC1_AHB_CBCR				 0x4201C
++#define SDCC2_APPS_CMD_RCGR			 0x43004
++#define SDCC2_APPS_CBCR				 0x43018
++#define SDCC2_AHB_CBCR				 0x4301C
++#define BLSP1_AHB_CBCR				 0x01008
++#define BLSP1_QUP1_SPI_APPS_CBCR		 0x02004
++#define BLSP1_QUP1_I2C_APPS_CBCR		 0x02008
++#define BLSP1_QUP1_I2C_APPS_CMD_RCGR		 0x0200C
++#define BLSP1_QUP2_I2C_APPS_CMD_RCGR		 0x03000
++#define BLSP1_QUP3_I2C_APPS_CMD_RCGR		 0x04000
++#define BLSP1_QUP4_I2C_APPS_CMD_RCGR		 0x05000
++#define BLSP1_QUP1_SPI_APPS_CMD_RCGR		 0x02024
++#define BLSP1_UART1_APPS_CBCR			 0x0203C
++#define BLSP1_UART1_APPS_CMD_RCGR		 0x02044
++#define BLSP1_QUP2_SPI_APPS_CBCR		 0x0300C
++#define BLSP1_QUP2_I2C_APPS_CBCR		 0x03010
++#define BLSP1_QUP2_SPI_APPS_CMD_RCGR		 0x03014
++#define BLSP1_UART2_APPS_CBCR			 0x0302C
++#define BLSP1_UART2_APPS_CMD_RCGR		 0x03034
++#define BLSP1_QUP3_SPI_APPS_CBCR		 0x0401C
++#define BLSP1_QUP3_I2C_APPS_CBCR		 0x04020
++#define BLSP1_QUP3_SPI_APPS_CMD_RCGR		 0x04024
++#define BLSP1_QUP4_SPI_APPS_CBCR		 0x0501C
++#define BLSP1_QUP4_I2C_APPS_CBCR		 0x05020
++#define BLSP1_QUP4_SPI_APPS_CMD_RCGR		 0x05024
++#define PDM_AHB_CBCR				 0x44004
++#define PDM2_CBCR				 0x4400C
++#define PDM2_CMD_RCGR				 0x44010
++#define PRNG_AHB_CBCR				 0x13004
++#define BOOT_ROM_AHB_CBCR			 0x1300C
++#define CRYPTO_CMD_RCGR				 0x16004
++#define CRYPTO_CBCR				 0x1601C
++#define CRYPTO_AXI_CBCR				 0x16020
++#define CRYPTO_AHB_CBCR				 0x16024
++#define GCC_AHB_CBCR				 0x30014
++#define GCC_XO_CMD_RCGR				 0x30018
++#define GCC_XO_CBCR				 0x30030
++#define GCC_XO_DIV4_CBCR			 0x30034
++#define APSS_AHB_CMD_RCGR			 0x46000
++#define APSS_AHB_CBCR				 0x4601C
++#define APSS_AXI_CBCR				 0x46020
++#define GFX_TBU_CBCR				 0x12010
++#define VENUS_TBU_CBCR				 0x12014
++#define APSS_TCU_CBCR				 0x12018
++#define GFX_TCU_CBCR				 0x12020
++#define MDP_TBU_CBCR				 0x1201C
++#define MDP_RT_TBU_CBCR				 0x1204C
++#define JPEG_TBU_CBCR				 0x12034
++#define SMMU_CFG_CBCR				 0x12038
++#define VFE_TBU_CBCR				 0x1203C
++#define CPP_TBU_CBCR				 0x12040
++#define SMMU_XPU_CBCR				 0x17010
++#define GTCU_AHB_CBCR				 0x12044
++#define APCS_GPLL_ENA_VOTE			 0x45000
++#define APCS_CLOCK_BRANCH_ENA_VOTE		 0x45004
++#define APCS_SMMU_CLOCK_BRANCH_ENA_VOTE		 0x4500C
++#define GCC_DEBUG_CLK_CTL			 0x74000
++#define CLOCK_FRQ_MEASURE_CTL			 0x74004
++#define CLOCK_FRQ_MEASURE_STATUS		 0x74008
++#define PLLTEST_PAD_CFG				 0x7400C
++#define GP1_CBCR				 0x08000
++#define GP1_CMD_RCGR				 0x08004
++#define GP2_CBCR				 0x09000
++#define GP2_CMD_RCGR				 0x09004
++#define GP3_CBCR				 0x0A000
++#define GP3_CMD_RCGR				 0x0A004
++#define VCODEC0_CMD_RCGR			 0x4C000
++#define VENUS0_VCODEC0_CBCR			 0x4C01C
++#define VENUS0_CORE0_VCODEC0_CBCR		 0x4C02C
++#define VENUS0_CORE1_VCODEC0_CBCR		 0x4C034
++#define VENUS0_AHB_CBCR				 0x4C020
++#define VENUS0_AXI_CBCR				 0x4C024
++#define PCLK0_CMD_RCGR				 0x4D000
++#define PCLK1_CMD_RCGR				 0x4D0B8
++#define MDP_CMD_RCGR				 0x4D014
++#define VSYNC_CMD_RCGR				 0x4D02C
++#define BYTE0_CMD_RCGR				 0x4D044
++#define BYTE1_CMD_RCGR				 0x4D0B0
++#define ESC0_CMD_RCGR				 0x4D05C
++#define ESC1_CMD_RCGR				 0x4D0A8
++#define MDSS_AHB_CBCR				 0x4D07C
++#define MDSS_AXI_CBCR				 0x4D080
++#define MDSS_PCLK0_CBCR				 0x4D084
++#define MDSS_PCLK1_CBCR				 0x4D0A4
++#define MDSS_MDP_CBCR				 0x4D088
++#define MDSS_VSYNC_CBCR				 0x4D090
++#define MDSS_BYTE0_CBCR				 0x4D094
++#define MDSS_BYTE1_CBCR				 0x4D0A0
++#define MDSS_ESC0_CBCR				 0x4D098
++#define MDSS_ESC1_CBCR				 0x4D09C
++#define CSI0PHYTIMER_CMD_RCGR			 0x4E000
++#define CAMSS_CSI0PHYTIMER_CBCR			 0x4E01C
++#define CSI1PHYTIMER_CMD_RCGR			 0x4F000
++#define CAMSS_CSI1PHYTIMER_CBCR			 0x4F01C
++#define CSI0_CMD_RCGR				 0x4E020
++#define CAMSS_CSI0_CBCR				 0x4E03C
++#define CAMSS_CSI0_AHB_CBCR			 0x4E040
++#define CAMSS_CSI0PHY_CBCR			 0x4E048
++#define CAMSS_CSI0RDI_CBCR			 0x4E050
++#define CAMSS_CSI0PIX_CBCR			 0x4E058
++#define CSI1_CMD_RCGR				 0x4F020
++#define CAMSS_CSI1_CBCR				 0x4F03C
++#define CAMSS_CSI1_AHB_CBCR			 0x4F040
++#define CAMSS_CSI1PHY_CBCR			 0x4F048
++#define CAMSS_CSI1RDI_CBCR			 0x4F050
++#define CAMSS_CSI1PIX_BCR			 0x4F054
++#define CAMSS_CSI1PIX_CBCR			 0x4F058
++#define CSI2_CMD_RCGR				 0x3C020
++#define CAMSS_CSI2_CBCR				 0x3C03C
++#define CAMSS_CSI2_AHB_CBCR			 0x3C040
++#define CAMSS_CSI2PHY_CBCR			 0x3C048
++#define CAMSS_CSI2RDI_CBCR			 0x3C050
++#define CAMSS_CSI2PIX_CBCR			 0x3C058
++#define CAMSS_ISPIF_AHB_CBCR			 0x50004
++#define CCI_CMD_RCGR				 0x51000
++#define CAMSS_CCI_CBCR				 0x51018
++#define CAMSS_CCI_AHB_CBCR			 0x5101C
++#define MCLK0_CMD_RCGR				 0x52000
++#define CAMSS_MCLK0_CBCR			 0x52018
++#define MCLK1_CMD_RCGR				 0x53000
++#define CAMSS_MCLK1_CBCR			 0x53018
++#define MCLK2_CMD_RCGR				 0x5C000
++#define CAMSS_MCLK2_CBCR			 0x5C018
++#define CAMSS_GP0_CMD_RCGR			 0x54000
++#define CAMSS_GP0_CBCR				 0x54018
++#define CAMSS_GP1_CMD_RCGR			 0x55000
++#define CAMSS_GP1_CBCR				 0x55018
++#define CAMSS_TOP_AHB_CBCR			 0x5A014
++#define CAMSS_AHB_CBCR				 0x56004
++#define CAMSS_MICRO_BCR				 0x56008
++#define CAMSS_MICRO_AHB_CBCR			 0x5600C
++#define JPEG0_CMD_RCGR				 0x57000
++#define CAMSS_JPEG0_CBCR			 0x57020
++#define CAMSS_JPEG_AHB_CBCR			 0x57024
++#define CAMSS_JPEG_AXI_CBCR			 0x57028
++#define VFE0_CMD_RCGR				 0x58000
++#define CPP_CMD_RCGR				 0x58018
++#define CAMSS_VFE0_CBCR				 0x58038
++#define CAMSS_CPP_CBCR				 0x5803C
++#define CAMSS_CPP_AHB_CBCR			 0x58040
++#define CAMSS_VFE_AHB_CBCR			 0x58044
++#define CAMSS_VFE_AXI_CBCR			 0x58048
++#define CAMSS_CSI_VFE0_CBCR			 0x58050
++#define GFX3D_CMD_RCGR				 0x59000
++#define OXILI_GFX3D_CBCR			 0x59020
++#define OXILI_GMEM_CBCR				 0x59024
++#define OXILI_AHB_CBCR				 0x59028
++#define OXILI_TIMER_CBCR			 0x59040
++#define CAMSS_TOP_AHB_CMD_RCGR			 0x5A000
++#define GX_DOMAIN_MISC				 0x5B00C
++#define VFE1_CMD_RCGR				 0x58054
++#define CAMSS_VFE1_CBCR				 0x5805C
++#define CAMSS_VFE1_AHB_CBCR			 0x58060
++#define CAMSS_CPP_AXI_CBCR			 0x58064
++#define CAMSS_VFE1_AXI_CBCR			 0x58068
++#define CAMSS_VFE1_GDSCR			 0x5806C
++#define CAMSS_CSI_VFE1_BCR			 0x58070
++#define CAMSS_CSI_VFE1_CBCR			 0x58074
++#define CAMSS_CPP_GDSCR				 0x58078
++#define SDCC3_APPS_CMD_RCGR			 0x39004
++#define SDCC3_APPS_CBCR				 0x39018
++#define SDCC3_AHB_CBCR				 0x3901C
++#define SDCC1_ICE_CORE_CMD_RCGR			 0x5D000
++#define SDCC1_ICE_CORE_CBCR			 0x5D014
++#define RBCPR_GFX_CBCR				 0x3A004
++#define RBCPR_GFX_AHB_CBCR			 0x3A008
++#define RBCPR_GFX_CMD_RCGR			 0x3A00C
++#define VFE1_TBU_CBCR				 0x12090
++#define GFX_1_TBU_CBCR				 0x12098
++#define VENUS_1_TBU_CBCR			 0x1209C
++#define BLSP2_AHB_CBCR				 0x0B008
++#define BLSP2_QUP1_SPI_APPS_CBCR		 0x0C004
++#define BLSP2_QUP1_I2C_APPS_CBCR		 0x0C008
++#define BLSP2_QUP1_I2C_APPS_CMD_RCGR		 0x0C00C
++#define BLSP2_QUP2_I2C_APPS_CMD_RCGR		 0x0D000
++#define BLSP2_QUP3_I2C_APPS_CMD_RCGR		 0x0F000
++#define BLSP2_QUP4_I2C_APPS_CMD_RCGR		 0x18000
++#define BLSP2_QUP1_SPI_APPS_CMD_RCGR		 0x0C024
++#define BLSP2_UART1_APPS_CBCR			 0x0C03C
++#define BLSP2_UART1_APPS_CMD_RCGR		 0x0C044
++#define BLSP2_QUP2_SPI_APPS_CBCR		 0x0D00C
++#define BLSP2_QUP2_I2C_APPS_CBCR		 0x0D010
++#define BLSP2_QUP2_SPI_APPS_CMD_RCGR		 0x0D014
++#define BLSP2_UART2_APPS_CBCR			 0x0D02C
++#define BLSP2_UART2_APPS_CMD_RCGR		 0x0D034
++#define BLSP2_QUP3_SPI_APPS_CBCR		 0x0F01C
++#define BLSP2_QUP3_I2C_APPS_CBCR		 0x0F020
++#define BLSP2_QUP3_SPI_APPS_CMD_RCGR		 0x0F024
++#define BLSP2_QUP4_SPI_APPS_CBCR		 0x1801C
++#define BLSP2_QUP4_I2C_APPS_CBCR		 0x18020
++#define BLSP2_QUP4_SPI_APPS_CMD_RCGR		 0x18024
++#define DSA_CORE_CMD_RCGR			 0x5E00C
++#define DSA_CORE_CBCR				 0x5E004
++#define DSA_NOC_CFG_AHB_CBCR			 0x5E008
++#define THROTTLE_GFX_1_CXO_CBCR			 0x5F004
++#define THROTTLE_GFX_1_AHB_CBCR			 0x5F008
++#define THROTTLE_GFX_1_AXI_CBCR			 0x5F00C
++#define OXILI_AON_CBCR				 0x59044
++#define CAMSS_VFE1_BCR				 0x5807C
++#define CAMSS_CPP_BCR				 0x58080
++#define USB2_HS_PHY_ONLY_BCR			 0x41034
++#define USB_HS_PHY_CFG_AHB_BCR			 0x41038
++#define QUSB2_PHY_BCR				 0x4103C
++#define USB_HS_PHY_CFG_AHB_CBCR			 0x41030
++#define APSS_MISC				 0x60000
++#define DCC_CBCR				 0x77004
++#define APS_0_CBCR				 0x78004
++#define APS_0_CMD_RCGR				 0x78008
++#define APS_1_CBCR				 0x79004
++#define APS_1_CMD_RCGR				 0x79008
++
++#define CLKFLAG_WAKEUP_CYCLES			 0x0
++#define CLKFLAG_SLEEP_CYCLES			 0x0
++
++/* Mux source select values */
++#define xo_source_val			0
++#define xo_a_source_val			0
++
++#define gpll0_source_val		1
++
++/* usb_fs_system_clk_src * dsa_core_clk_src */
++#define gpll0_out_source_val		2
++
++/* sdcc1_ice_core_clk_src * aps_0_clk_src  * aps_1_clk_src  */
++#define gpll0_out_m_source_val		3
++
++/* mdp_clk_src */
++#define gpll0_out_mdp_source_val	6
++#define gpll3_aux_source_val		4
++
++/* usb_fs_ic_clk_src  * pclk0_clk_src  * vsync_clk_src
++ * byte0_clk_src  * pclk1_clk_src  * byte1_clk_src
++ * cci_clk_src */
++#define gpll0_aux_source_val		2
++
++/* esc0_clk_src  * esc1_clk_src  */
++#define gpll0_aux_esc_source_val	3
++
++/* cpp_clk_src */
++#define gpll2_source_val		2
++#define gpll2_out_source_val		4
++#define gpll4_aux_source_val		3
++#define gpll6_out_m_source_val		5
++
++/* vcodec0_clk_src  * vfe0_clk_src  * vfe1_clk_src */
++#define gpll2_aux_source_val		3
++
++/* gfx3d_clk_src  */
++#define gpll2_gfx3d_source_val		4
++#define gpll3_source_val		2
++#define gpll4_gfx3d_source_val		5
++#define gpll6_gfx3d_source_val		3
++
++/* sdcc1_ice_core_clk_src * dsa_core_clk_src */
++#define gpll4_source_val		1
++
++/* vfe0_clk_src * vfe1_clk_src * aps_0_clk_src * aps_1_clk_src
++ * sdcc1_apss */
++#define gpll4_out_source_val		2
++
++/* usb_fs_system_clk_src  * usb_fs_ic_clk_src
++ * aps_0_clk_src  * aps_1_clk_src */
++#define gpll6_source_val		1
++
++/* mdp_clk_src  * mclk0_clk_src  * mclk1_clk_src  * mclk2_clk_src */
++#define gpll6_out_source_val		3
++
++/* usb_hs_system_clk_src * vcodec0_clk_src */
++#define gpll6_aux_source_val		2
++
++#define dsi0_phypll_mm_source_val	1
++#define dsi1_phypll_mm_source_val	1
++#define dsi0_phypll_clk_mm_source_val	3
++
++#define F(f, s, div, m, n) \
++	{ \
++		.freq_hz = (f), \
++		.src_clk = &s##_clk_src.c, \
++		.m_val = (m), \
++		.n_val = ~((n)-(m)) * !!(n), \
++		.d_val = ~(n),\
++		.div_src_val = BVAL(4, 0, (int)(2*(div) - 1)) \
++			| BVAL(10, 8, s##_source_val), \
++	}
++
++#define F_MDSS(f, s, div, m, n) \
++	{ \
++		.freq_hz = (f), \
++		.m_val = (m), \
++		.n_val = ~((n)-(m)) * !!(n), \
++		.d_val = ~(n),\
++		.div_src_val = BVAL(4, 0, (int)(2*(div) - 1)) \
++			| BVAL(10, 8, s##_mm_source_val), \
++	}
++
++#define VDD_DIG_FMAX_MAP1(l1, f1) \
++	.vdd_class = &vdd_dig, \
++	.fmax = (unsigned long[VDD_DIG_NUM]) {  \
++		[VDD_DIG_##l1] = (f1),          \
++	},                                      \
++	.num_fmax = VDD_DIG_NUM
++
++#define VDD_DIG_FMAX_MAP2(l1, f1, l2, f2) \
++	.vdd_class = &vdd_dig, \
++	.fmax = (unsigned long[VDD_DIG_NUM]) {  \
++		[VDD_DIG_##l1] = (f1),          \
++		[VDD_DIG_##l2] = (f2),          \
++	},                                      \
++	.num_fmax = VDD_DIG_NUM
++
++#define VDD_DIG_FMAX_MAP3(l1, f1, l2, f2, l3, f3) \
++	.vdd_class = &vdd_dig, \
++	.fmax = (unsigned long[VDD_DIG_NUM]) {  \
++		[VDD_DIG_##l1] = (f1),          \
++		[VDD_DIG_##l2] = (f2),          \
++		[VDD_DIG_##l3] = (f3),          \
++	},                                      \
++	.num_fmax = VDD_DIG_NUM
++
++#define VDD_DIG_FMAX_MAP4(l1, f1, l2, f2, l3, f3, l4, f4) \
++	.vdd_class = &vdd_dig, \
++	.fmax = (unsigned long[VDD_DIG_NUM]) {  \
++		[VDD_DIG_##l1] = (f1),          \
++		[VDD_DIG_##l2] = (f2),          \
++		[VDD_DIG_##l3] = (f3),          \
++		[VDD_DIG_##l4] = (f4),          \
++	},                                      \
++	.num_fmax = VDD_DIG_NUM
++
++#define VDD_DIG_FMAX_MAP5(l1, f1, l2, f2, l3, f3, l4, f4, l5, f5) \
++	.vdd_class = &vdd_dig, \
++	.fmax = (unsigned long[VDD_DIG_NUM]) {  \
++		[VDD_DIG_##l1] = (f1),          \
++		[VDD_DIG_##l2] = (f2),          \
++		[VDD_DIG_##l3] = (f3),          \
++		[VDD_DIG_##l4] = (f4),          \
++		[VDD_DIG_##l5] = (f5),          \
++	},                                      \
++	.num_fmax = VDD_DIG_NUM
++
++enum vdd_dig_levels {
++	VDD_DIG_NONE,
++	VDD_DIG_LOWER,
++	VDD_DIG_LOW,
++	VDD_DIG_NOMINAL,
++	VDD_DIG_NOM_PLUS,
++	VDD_DIG_HIGH,
++	VDD_DIG_NUM
++};
++
++static int vdd_level[] = {
++	RPM_REGULATOR_LEVEL_NONE,               /* VDD_DIG_NONE */
++	RPM_REGULATOR_LEVEL_SVS,		/* VDD_DIG_LOWER  */
++	RPM_REGULATOR_LEVEL_SVS_PLUS,		/* VDD_DIG_LOW */
++	RPM_REGULATOR_LEVEL_NOM,		/* VDD_DIG_NOMINAL */
++	RPM_REGULATOR_LEVEL_NOM_PLUS,		/* VDD_DIG_NOM_PLUS */
++	RPM_REGULATOR_LEVEL_TURBO,		/* VDD_DIG_TURBO */
++};
++
++static DEFINE_VDD_REGULATORS(vdd_dig, VDD_DIG_NUM, 1, vdd_level, NULL);
++static DEFINE_VDD_REGS_INIT(vdd_gfx, 1);
++
++#define RPM_MISC_CLK_TYPE	0x306b6c63
++#define RPM_BUS_CLK_TYPE	0x316b6c63
++#define RPM_MEM_CLK_TYPE	0x326b6c63
++#define RPM_IPA_CLK_TYPE	0x00617069
++#define RPM_SMD_KEY_ENABLE	0x62616E45
++
++#define XO_ID			0x0
++#define QDSS_ID			0x1
++#define BUS_SCALING		0x2
++
++#define PCNOC_ID		0x0
++#define SNOC_ID			0x1
++#define SYSMMNOC_ID		0x2
++#define BIMC_ID			0x0
++#define IPA_ID			0x0
++
++#define BB_CLK1_ID		0x1
++#define BB_CLK2_ID		0x2
++#define RF_CLK2_ID		0x5
++#define DIV_CLK2_ID		0xc
++#endif
+diff --git a/include/linux/clk/msm-clock-generic.h b/include/linux/clk/msm-clock-generic.h
+index 010a37f46..fc9aeec1e 100644
+--- a/include/linux/clk/msm-clock-generic.h
++++ b/include/linux/clk/msm-clock-generic.h
+@@ -296,6 +296,8 @@ struct mux_div_clk {
+ 	u32				safe_div;
+ 	struct clk			*safe_parent;
+ 	unsigned long			safe_freq;
++	unsigned long			*safe_freqs;
++	int				safe_num;
+ 	bool				try_get_rate;
+ 	bool				force_enable_md;
+ };
+diff --git a/include/soc/qcom/clock-pll.h b/include/soc/qcom/clock-pll.h
+index dd7e186d0..9cbf58b8a 100644
+--- a/include/soc/qcom/clock-pll.h
++++ b/include/soc/qcom/clock-pll.h
+@@ -64,6 +64,7 @@ struct pll_config_vals {
+ 	u32 pre_div_masked;
+ 	u32 config_ctl_val;
+ 	u32 config_ctl_hi_val;
++	u32 vco_mode_masked;
+ 	u32 test_ctl_lo_val;
+ 	u32 test_ctl_hi_val;
+ 	u32 alpha_val;
+@@ -138,6 +139,13 @@ static inline struct pll_vote_clk *to_pll_vote_clk(struct clk *c)
+  * @c: clk
+  * @base: pointer to base address of ioremapped registers.
+  */
++struct pll_vco_data {
++	unsigned long min_freq;
++	unsigned long max_freq;
++	u32 vco_val;
++	u32 config_ctl_val;
++};
++
+ struct pll_clk {
+ 	void __iomem *const mode_reg;
+ 	void __iomem *const l_reg;
+@@ -155,6 +163,7 @@ struct pll_clk {
+ 	bool init_test_ctl;
+ 	bool pgm_test_ctl_enable;
+ 	bool test_ctl_dbg;
++	struct pll_vco_data data;
+ 
+ 	struct pll_config_masks masks;
+ 	struct pll_config_vals vals;
+@@ -177,6 +186,8 @@ extern const struct clk_ops clk_ops_local_pll;
+ extern const struct clk_ops clk_ops_sr2_pll;
+ extern const struct clk_ops clk_ops_acpu_pll;
+ extern const struct clk_ops clk_ops_variable_rate_pll;
++extern const struct clk_ops clk_ops_hf_pll;
++extern const struct clk_ops clk_ops_sr_pll;
+ extern const struct clk_ops clk_ops_variable_rate_pll_hwfsm;
+ 
+ void __variable_rate_pll_init(struct clk *c);

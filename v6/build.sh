@@ -1,0 +1,21 @@
+#!/bin/sh
+# Run at the FP3 kernel root after applying patches 0001 and 0002:
+#   sh /path/to/v6/build.sh
+set -e
+V6=$(dirname "$(readlink -f "$0")")
+export ARCH=arm64 CROSS_COMPILE=${CROSS_COMPILE:-aarch64-linux-gnu-}
+make O=out lineageos_FP3_defconfig
+scripts/kconfig/merge_config.sh -m -O out out/.config "$V6/config/t713-stage1.config"
+make O=out olddefconfig
+for c in ARCH_MSM8976 PINCTRL_MSM8976 SERIAL_MSM_CONSOLE PSTORE_RAM; do
+	grep -q "^CONFIG_$c=y" out/.config || { echo "CONFIG_$c missing"; exit 1; }
+done
+make O=out -j"$(nproc)" Image.gz
+make O=out scripts
+mkdir -p out/t713
+for f in "$V6"/dts/*.dts; do
+	n=$(basename "$f" .dts)
+	cpp -nostdinc -undef -D__DTS__ -x assembler-with-cpp -I include -I "$V6/dts" "$f" |
+		out/scripts/dtc/dtc -I dts -O dtb -p 1024 -o out/t713/$n.dtb -
+done
+ls -l out/arch/arm64/boot/Image.gz out/t713
