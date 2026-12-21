@@ -12,6 +12,12 @@ grep -A1 'Failed to read SMEM_ID_VENDOR2' $F | grep -q 'return;' ||
 	sed -i '/Failed to read SMEM_ID_VENDOR2/a\		return;' $F
 grep -A1 'Failed to read SMEM_ID_VENDOR2' $F | grep -q 'return;' ||
 	{ echo "0004 socinfo fix not applied"; exit 1; }
+# camera off: audio avtimer.c must not call into the camera ISP driver
+A=techpack/audio/dsp/avtimer.c
+grep -q '^#define msm_isp_set_avtimer_fptr' $A ||
+	sed -i '/^static void avcs_set_isp_fptr/i\#define msm_isp_set_avtimer_fptr(x) ((void)(x))' $A
+grep -q '^#define msm_isp_set_avtimer_fptr' $A ||
+	{ echo "avtimer fix not applied"; exit 1; }
 export ARCH=arm64 CROSS_COMPILE=${CROSS_COMPILE:-aarch64-linux-gnu-}
 make O=out lineageos_FP3_defconfig
 scripts/kconfig/merge_config.sh -m -O out out/.config "$V6/config/t713-stage1.config"
