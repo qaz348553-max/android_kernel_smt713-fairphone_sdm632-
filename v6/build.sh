@@ -6,6 +6,8 @@ V6=$(dirname "$(readlink -f "$0")")
 # v7: early ramoops log; drop the UART earlycon (UART2 clock may be off)
 grep -q t713_ramcon arch/arm64/kernel/setup.c || git apply "$V6"/patches/0003-*.patch
 sed -i '/earlycon=/d' "$V6"/dts/*.dts
+# 0004 (v7): GCC reset controller (USB core/phy/por BCR) for msm_otg core_reset
+grep -q gcc_8976_resets drivers/clk/msm/clock-gcc-8976.c || git apply "$V6"/patches/0004-*.patch
 # 0004: return instead of dereferencing NULL in smem_get_ddr_manufacturer_id
 F=drivers/soc/qcom/socinfo.c
 grep -A1 'Failed to read SMEM_ID_VENDOR2' $F | grep -q 'return;' ||
@@ -40,3 +42,6 @@ for f in "$V6"/dts/*.dts; do
 		out/scripts/dtc/dtc -I dts -O dtb -p 1024 -o out/t713/$n.dtb -
 done
 ls -l out/arch/arm64/boot/Image.gz out/t713
+# v7: DTBs from the working stock-based test image (soc.0 / eMMC / reserved-memory fixes) + USB resets
+cp "$V6"/dtb-stock/*.dtb out/t713/
+ls -l out/t713
