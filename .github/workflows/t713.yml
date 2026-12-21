@@ -1,0 +1,24 @@
+name: T713 4.9 stage1
+on: workflow_dispatch
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Tools
+        run: sudo apt-get update && sudo apt-get install -y gcc-aarch64-linux-gnu bc bison flex libssl-dev
+      - name: Patch
+        run: git apply v6/patches/0001-*.patch v6/patches/0002-*.patch
+      - name: Build
+        run: |
+          set -o pipefail
+          sh v6/build.sh 2>&1 | tee build.log
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: t713-stage1
+          path: |
+            build.log
+            out/.config
+            out/arch/arm64/boot/Image.gz
+            out/t713/
