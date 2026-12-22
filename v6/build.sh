@@ -24,6 +24,8 @@ grep -q '^#define msm_isp_set_avtimer_fptr' $A ||
 grep -q 'T713: no pinctrl in DT' drivers/mmc/host/sdhci-msm.c || git apply "$V6"/patches/0005-*.patch
 grep -q 'T713: no pinctrl in DT' drivers/mmc/host/sdhci-msm.c ||
 	{ echo "0005 sdhci-msm fix not applied"; exit 1; }
+# 0006 (v15): msm8976 DSI PLL (28nm HPM)
+[ -f drivers/clk/msm/mdss/mdss-dsi-pll-28hpm.c ] || git apply "$V6"/patches/0006-*.patch
 export ARCH=arm64 CROSS_COMPILE=${CROSS_COMPILE:-aarch64-linux-gnu-}
 make O=out lineageos_FP3_defconfig
 scripts/kconfig/merge_config.sh -m -O out out/.config "$V6/config/t713-stage1.config"
