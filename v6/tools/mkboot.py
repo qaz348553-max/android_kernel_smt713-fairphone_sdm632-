@@ -30,7 +30,7 @@ for variant, blob in blobs:
 dtimg = pad(table + b'\0' * 4) + b''.join(x for _, x in blobs)
 
 cmd = b[64:576].split(b'\0')[0].decode().split()
-cmd = [c for c in cmd if not c.startswith('console=') and c != 'earlyprintk']
+cmd = [c for c in cmd if not c.startswith('console=') and c not in ('earlyprintk', 'ignore_loglevel', 'panic=5')]
 cmd += ['console=ttyMSM0,115200n8', 'ignore_loglevel', 'panic=5']
 cmd = ' '.join(cmd).encode()
 assert len(cmd) < 512
