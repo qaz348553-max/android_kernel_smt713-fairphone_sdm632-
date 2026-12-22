@@ -1,0 +1,13 @@
+--- a/drivers/mmc/host/sdhci-msm.c	2026-12-22 09:11:52.098973167 +0000
++++ b/drivers/mmc/host/sdhci-msm.c	2026-12-22 09:11:52.115546374 +0000
+@@ -1487,6 +1487,10 @@
+ {
+ 	int ret = 0;
+ 
++	/* T713: no pinctrl in DT -> pctrl_data is NULL; avoid NULL deref (Oops at 200MHz) */
++	if (!pdata->pctrl_data)
++		return 0;
++
+ 	if (clock > 150000000) {
+ 		if (pdata->pctrl_data->pins_drv_type_200MHz)
+ 			ret = pinctrl_select_state(pdata->pctrl_data->pctrl,

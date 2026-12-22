@@ -20,6 +20,10 @@ grep -q '^#define msm_isp_set_avtimer_fptr' $A ||
 	sed -i '/^static void avcs_set_isp_fptr/i\#define msm_isp_set_avtimer_fptr(x) ((void)(x))' $A
 grep -q '^#define msm_isp_set_avtimer_fptr' $A ||
 	{ echo "avtimer fix not applied"; exit 1; }
+# 0005 (v10): sdhci_msm_config_pinctrl_drv_type dereferenced NULL pctrl_data (no pinctrl in DT) -> Oops at 200MHz
+grep -q 'T713: no pinctrl in DT' drivers/mmc/host/sdhci-msm.c || git apply "$V6"/patches/0005-*.patch
+grep -q 'T713: no pinctrl in DT' drivers/mmc/host/sdhci-msm.c ||
+	{ echo "0005 sdhci-msm fix not applied"; exit 1; }
 export ARCH=arm64 CROSS_COMPILE=${CROSS_COMPILE:-aarch64-linux-gnu-}
 make O=out lineageos_FP3_defconfig
 scripts/kconfig/merge_config.sh -m -O out out/.config "$V6/config/t713-stage1.config"
@@ -42,8 +46,7 @@ for f in "$V6"/dts/*.dts; do
 		out/scripts/dtc/dtc -I dts -O dtb -p 1024 -o out/t713/$n.dtb -
 done
 ls -l out/arch/arm64/boot/Image.gz out/t713
-# v7/v9: DTBs from the working stock-based test image (soc.0 / eMMC / reserved-memory fixes + USB resets);
-# v9: sdhci node trimmed by tools/patch_sdhci.sh (ICE / bus-scaling / PM-QoS removed)
+# v7: DTBs from the working stock-based test image (soc.0 / eMMC / reserved-memory fixes + USB resets)
 cp "$V6"/dtb-stock/*.dtb out/t713/
 # v9: 다음 Oops를 정확히 해독할 수 있게 심볼 파일을 같이 저장
 cp out/System.map out/t713/
