@@ -1,0 +1,30 @@
+[HANDOFF v24]
+!!!파일을 받으면 무조건 확인 후 묻지말고 바로 만들기. 이후 handoff새로 만들기. 만약 채팅창에 질문이 있으면 바로 만들지말기.
+상태: t713_v24_boot.img 생성 (v23 DTB 4종에서 pinctrl만 비활성, 커널/램디스크 동일). 실기기 미검증. 복구는 v22 boot.img.
+md5 b2bda01b944e540635cebc675ba1482c (16527376 bytes)
+
+[v23 실기기 결과]
+- 삼성 로고 유지, adb devices에 안 뜸. v23 부팅 로그는 확보 못 함.
+[받은 로그 판정]
+- boot_logs(userspace/adb 도달): pinctrl probe -22, SPI enabled -> v23 아님(v22로 추정)
+- pstore/ramoops: 2.19s msm_spi_pm_resume_runtime external abort. SPI enabled DT -> v23 아닌 이전 빌드의 잔여 로그
+[원인 추정]
+- v23 DTB는 pinctrl에 reg-names=pinctrl_regs, gpio/interrupt-controller가 들어가 pinctrl이 실제 probe됨 (v22 로그에서는 실패). GPU 변경과 무관한 차이.
+[v24 변경: v24_patch.py]
+- pinctrl reg-names -> pinctrl_regx (probe -22 재현), gpio/interrupt-controller, #gpio/#interrupt-cells NOP
+- SPI disabled, GPU 변경은 v23 그대로
+[다음 확인]
+- adb 되면: adb shell dmesg > dmesg24.txt ; adb shell ls -l /dev/kgsl-3d0 /vendor/firmware/a530* ; adb logcat -d > logcat24.txt
+- 안 되면: 로고 상태에서 전원+홈+볼륨다운으로 리셋 직후 볼륨업으로 바꿔 TWRP 진입, /sys/fs/pstore/ 회수. 첫 줄 시간 말고 내용(pm8004, gcc-gfx, spi 유무)으로 어느 빌드 로그인지 확인.
+  -> 그래도 실패하면 다음 빌드는 GPU(kgsl/smmu) disabled로 분리 시험
+- v22 boot.img를 함께 올리면 v22 DTB와 직접 비교 (가정 확정)
+[남은 과제]
+- GPU 펌웨어 로드, Adreno 블롭(V@251) 호환, 패널 출력, CPR, 300MHz 상한 해제
+- 커널 소스: spi_qsd 에러 처리, mdss_dsi TE gpio_is_valid, mdss_mdp_ctl_destroy IS_ERR, pinctrl pdc_regs (pinctrl 재활성 전 필수 점검)
+- t713_v6_v24.zip의 v6/ 를 저장소에 덮어쓰면 v24 DTB 반영됨 (stage3_gpu_dt.py는 저장소에 없고 미포함, DTB에는 적용돼 있음)
+
+저장소 (삭제 금지):
+- 작업 커널: https://github.com/qaz348553-max/android_kernel_smt713-fairphone_sdm632-
+- 참고(3.10): https://github.com/team-infusion-developers/android_kernel_samsung_msm8976
+- 참고(6.18): https://github.com/zhafknight/android_kernel_samsung_msm8976_6.18
+- 원본(3.10 OC): https://github.com/qaz348553-max/android_kernel_samsung_msm8976
