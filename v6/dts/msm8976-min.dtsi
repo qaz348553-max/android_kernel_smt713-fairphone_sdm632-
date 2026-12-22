@@ -200,25 +200,6 @@
 			qcom,ipi-ping;
 		};
 
-		/* eMMC host (sdc1). Properties mirror the stock DTB (sdhci@7824900). */
-		sdhc_1: sdhci@7824900 {
-			compatible = "qcom,sdhci-msm";
-			reg = <0x7824900 0x500>, <0x7824000 0x800>, <0x7824E00 0x200>;
-			reg-names = "hc_mem", "core_mem", "cmdq_mem";
-			interrupts = <0 123 0>, <0 138 0>;
-			interrupt-names = "hc_irq", "pwr_irq";
-			clocks = <&clock_gcc clk_gcc_sdcc1_ahb_clk>,
-				 <&clock_gcc clk_gcc_sdcc1_apps_clk>;
-			clock-names = "iface_clk", "core_clk";
-			qcom,clk-rates = <0x61A80 0x17D7840 0x2FAF080 0x5F5E100 0xB1C3D00 0x16387A00>;
-			qcom,bus-width = <8>;
-			qcom,nonremovable;
-			pinctrl-names = "active", "sleep";
-			pinctrl-0 = <&sdc1_clk_on &sdc1_cmd_on &sdc1_data_on &sdc1_rclk_on>;
-			pinctrl-1 = <&sdc1_clk_off &sdc1_cmd_off &sdc1_data_off &sdc1_rclk_off>;
-			status = "ok";
-		};
-
 		tlmm: pinctrl@1000000 {
 			compatible = "qcom,msm8976-pinctrl";
 			reg = <0x1000000 0x300000>;
@@ -238,65 +219,6 @@
 					pins = "gpio4", "gpio5";
 					drive-strength = <2>;
 					bias-pull-down;
-				};
-			};
-
-			/* eMMC (sdc1) pin config; group names from 0002 driver patch.
-			 * drive-strength in mA. "_on" = active, "_off" = sleep. */
-			sdc1_clk_on: sdc1_clk_on {
-				config {
-					pins = "sdc1_clk";
-					bias-disable;
-					drive-strength = <16>;
-				};
-			};
-			sdc1_clk_off: sdc1_clk_off {
-				config {
-					pins = "sdc1_clk";
-					bias-disable;
-					drive-strength = <2>;
-				};
-			};
-			sdc1_cmd_on: sdc1_cmd_on {
-				config {
-					pins = "sdc1_cmd";
-					bias-pull-up;
-					drive-strength = <10>;
-				};
-			};
-			sdc1_cmd_off: sdc1_cmd_off {
-				config {
-					pins = "sdc1_cmd";
-					bias-pull-up;
-					drive-strength = <2>;
-				};
-			};
-			sdc1_data_on: sdc1_data_on {
-				config {
-					pins = "sdc1_data";
-					bias-pull-up;
-					drive-strength = <10>;
-				};
-			};
-			sdc1_data_off: sdc1_data_off {
-				config {
-					pins = "sdc1_data";
-					bias-pull-up;
-					drive-strength = <2>;
-				};
-			};
-			sdc1_rclk_on: sdc1_rclk_on {
-				config {
-					pins = "sdc1_rclk";
-					bias-pull-down;
-					drive-strength = <10>;
-				};
-			};
-			sdc1_rclk_off: sdc1_rclk_off {
-				config {
-					pins = "sdc1_rclk";
-					bias-pull-down;
-					drive-strength = <2>;
 				};
 			};
 		};

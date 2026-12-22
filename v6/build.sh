@@ -42,5 +42,10 @@ for f in "$V6"/dts/*.dts; do
 		out/scripts/dtc/dtc -I dts -O dtb -p 1024 -o out/t713/$n.dtb -
 done
 ls -l out/arch/arm64/boot/Image.gz out/t713
-# v8: dtb-stock is no longer copied; DTBs come from dts/ above
+# v7/v9: DTBs from the working stock-based test image (soc.0 / eMMC / reserved-memory fixes + USB resets);
+# v9: sdhci node trimmed by tools/patch_sdhci.sh (ICE / bus-scaling / PM-QoS removed)
+cp "$V6"/dtb-stock/*.dtb out/t713/
+# v9: 다음 Oops를 정확히 해독할 수 있게 심볼 파일을 같이 저장
+cp out/System.map out/t713/
+gzip -c out/vmlinux > out/t713/vmlinux.gz
 ls -l out/t713
