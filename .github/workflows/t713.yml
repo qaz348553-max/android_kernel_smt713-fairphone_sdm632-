@@ -8,7 +8,7 @@ jobs:
       - name: Tools
         run: sudo apt-get update && sudo apt-get install -y gcc-aarch64-linux-gnu bc bison flex libssl-dev
       - name: Patch
-        run: git apply v6/patches/0001-*.patch v6/patches/0002-*.patch
+        run: git apply v6/patches/0001-*.patch v6/patches/0002-*.patch v6/patches/0009-*.patch
       - name: Build
         run: |
           set -o pipefail
