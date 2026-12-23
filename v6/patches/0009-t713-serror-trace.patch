@@ -1,0 +1,215 @@
+diff --git a/drivers/gpu/msm/adreno.c b/drivers/gpu/msm/adreno.c
+index ea2240cb1..01f04c4c0 100644
+--- a/drivers/gpu/msm/adreno.c
++++ b/drivers/gpu/msm/adreno.c
+@@ -10,6 +10,7 @@
+  * GNU General Public License for more details.
+  *
+  */
++#include <linux/t713_trace.h>
+ #include <linux/module.h>
+ #include <linux/uaccess.h>
+ #include <linux/sched.h>
+@@ -3228,7 +3229,9 @@ static void adreno_regwrite(struct kgsl_device *device,
+ 	 * i.e. act like normal writel()
+ 	 */
+ 	wmb();
++	T713_LOG("GPU W 0x%x=0x%x", offsetwords, value);
+ 	__raw_writel(value, reg);
++	T713_LOG("GPU ok 0x%x", offsetwords);
+ }
+ 
+ static void adreno_gmu_regwrite(struct kgsl_device *device,
+diff --git a/drivers/gpu/msm/kgsl.c b/drivers/gpu/msm/kgsl.c
+index 66102af23..2ab5935e5 100644
+--- a/drivers/gpu/msm/kgsl.c
++++ b/drivers/gpu/msm/kgsl.c
+@@ -10,6 +10,7 @@
+  * GNU General Public License for more details.
+  *
+  */
++#include <linux/t713_trace.h>
+ #include <linux/module.h>
+ #include <linux/fb.h>
+ #include <linux/file.h>
+@@ -1169,6 +1170,11 @@ static int kgsl_open_device(struct kgsl_device *device)
+ 	return result;
+ }
+ 
++int t713_armed;
++EXPORT_SYMBOL(t713_armed);
++atomic_t t713_cnt = ATOMIC_INIT(0);
++EXPORT_SYMBOL(t713_cnt);
++
+ static int kgsl_open(struct inode *inodep, struct file *filep)
+ {
+ 	int result;
+@@ -1179,6 +1185,9 @@ static int kgsl_open(struct inode *inodep, struct file *filep)
+ 	device = kgsl_get_minor(minor);
+ 	BUG_ON(device == NULL);
+ 
++	WRITE_ONCE(t713_armed, 1);
++	T713_LOG("kgsl_open");
++
+ 	result = pm_runtime_get_sync(&device->pdev->dev);
+ 	if (result < 0) {
+ 		KGSL_DRV_ERR(device,
+diff --git a/drivers/gpu/msm/kgsl_iommu.h b/drivers/gpu/msm/kgsl_iommu.h
+index 65460f743..b188febbb 100644
+--- a/drivers/gpu/msm/kgsl_iommu.h
++++ b/drivers/gpu/msm/kgsl_iommu.h
+@@ -12,6 +12,7 @@
+  */
+ #ifndef __KGSL_IOMMU_H
+ #define __KGSL_IOMMU_H
++#include <linux/t713_trace.h>
+ 
+ #ifdef CONFIG_QCOM_IOMMU
+ #include <linux/qcom_iommu.h>
+@@ -197,16 +198,22 @@ kgsl_iommu_reg(struct kgsl_iommu_context *ctx, enum kgsl_iommu_reg_map reg)
+ 	return ctx->regbase + kgsl_iommu_reg_list[reg];
+ }
+ 
+-#define KGSL_IOMMU_SET_CTX_REG_Q(_ctx, REG, val) \
++#define KGSL_IOMMU_SET_CTX_REG_Q(_ctx, REG, val) do { \
++		T713_LOG("KIOMMU W " #REG " =0x%llx", (unsigned long long)(val)); \
+ 		writeq_relaxed((val), \
+-			kgsl_iommu_reg((_ctx), KGSL_IOMMU_CTX_##REG))
++			kgsl_iommu_reg((_ctx), KGSL_IOMMU_CTX_##REG)); \
++		T713_LOG("KIOMMU ok " #REG); \
++	} while (0)
+ 
+ #define KGSL_IOMMU_GET_CTX_REG_Q(_ctx, REG) \
+ 		readq_relaxed(kgsl_iommu_reg((_ctx), KGSL_IOMMU_CTX_##REG))
+ 
+-#define KGSL_IOMMU_SET_CTX_REG(_ctx, REG, val) \
++#define KGSL_IOMMU_SET_CTX_REG(_ctx, REG, val) do { \
++		T713_LOG("KIOMMU W " #REG " =0x%llx", (unsigned long long)(val)); \
+ 		writel_relaxed((val), \
+-			kgsl_iommu_reg((_ctx), KGSL_IOMMU_CTX_##REG))
++			kgsl_iommu_reg((_ctx), KGSL_IOMMU_CTX_##REG)); \
++		T713_LOG("KIOMMU ok " #REG); \
++	} while (0)
+ 
+ #define KGSL_IOMMU_GET_CTX_REG(_ctx, REG) \
+ 		readl_relaxed(kgsl_iommu_reg((_ctx), KGSL_IOMMU_CTX_##REG))
+diff --git a/drivers/gpu/msm/kgsl_pwrctrl.c b/drivers/gpu/msm/kgsl_pwrctrl.c
+index 85e1bf853..e5c6e2dfd 100644
+--- a/drivers/gpu/msm/kgsl_pwrctrl.c
++++ b/drivers/gpu/msm/kgsl_pwrctrl.c
+@@ -11,6 +11,7 @@
+  *
+  */
+ 
++#include <linux/t713_trace.h>
+ #include <linux/export.h>
+ #include <linux/interrupt.h>
+ #include <asm/page.h>
+@@ -1690,6 +1691,8 @@ static void kgsl_pwrctrl_clk(struct kgsl_device *device, int state,
+ 	struct kgsl_pwrctrl *pwr = &device->pwrctrl;
+ 	int i = 0;
+ 
++	T713_LOG("PWR clk %d", state);
++
+ 	if (kgsl_gmu_isenabled(device))
+ 		return;
+ 	if (test_bit(KGSL_PWRFLAGS_CLK_ON, &pwr->ctrl_flags))
+@@ -1800,6 +1803,8 @@ static void kgsl_pwrctrl_axi(struct kgsl_device *device, int state)
+ {
+ 	struct kgsl_pwrctrl *pwr = &device->pwrctrl;
+ 
++	T713_LOG("PWR axi %d", state);
++
+ 	if (test_bit(KGSL_PWRFLAGS_AXI_ON, &pwr->ctrl_flags))
+ 		return;
+ 
+@@ -1866,6 +1871,8 @@ static int kgsl_pwrctrl_pwrrail(struct kgsl_device *device, int state)
+ 	struct kgsl_pwrctrl *pwr = &device->pwrctrl;
+ 	int status = 0;
+ 
++	T713_LOG("PWR pwrrail %d", state);
++
+ 	if (kgsl_gmu_isenabled(device))
+ 		return 0;
+ 	/*
+@@ -1902,6 +1909,8 @@ static void kgsl_pwrctrl_irq(struct kgsl_device *device, int state)
+ {
+ 	struct kgsl_pwrctrl *pwr = &device->pwrctrl;
+ 
++	T713_LOG("PWR irq %d", state);
++
+ 	if (state == KGSL_PWRFLAGS_ON) {
+ 		if (!test_and_set_bit(KGSL_PWRFLAGS_IRQ_ON,
+ 			&pwr->power_flags)) {
+diff --git a/drivers/iommu/arm-smmu.c b/drivers/iommu/arm-smmu.c
+index 004460d85..8e23ed281 100755
+--- a/drivers/iommu/arm-smmu.c
++++ b/drivers/iommu/arm-smmu.c
+@@ -62,6 +62,20 @@
+ #include <soc/qcom/msm_tz_smmu.h>
+ 
+ #include "io-pgtable.h"
++#include <linux/t713_trace.h>
++
++#undef writel_relaxed
++#define writel_relaxed(v, c) ({						\
++	u32 __v = (v); void __iomem *__c = (c);				\
++	T713_LOG("SMMU W %p=0x%x from %pS", __c, __v, (void *)_THIS_IP_); \
++	__raw_writel((__force u32)cpu_to_le32(__v), __c);		\
++	T713_LOG("SMMU ok"); })
++#undef writeq_relaxed
++#define writeq_relaxed(v, c) ({						\
++	u64 __v = (v); void __iomem *__c = (c);				\
++	T713_LOG("SMMU Q %p=0x%llx", __c, (unsigned long long)__v);	\
++	__raw_writeq((__force u64)cpu_to_le64(__v), __c);		\
++	T713_LOG("SMMU ok"); })
+ 
+ /* Maximum number of context banks per SMMU */
+ #define ARM_SMMU_MAX_CBS		128
+@@ -3736,6 +3750,7 @@ static int __qsmmuv2_halt(struct arm_smmu_device *smmu, bool wait)
+ 		phys_addr_t impl_def1_base_phys = impl_def1_base - smmu->base +
+ 							smmu->phys_addr;
+ 
++		T713_LOG("SCM io_write reg=0x%x", (u32)reg);
+ 		if (scm_io_write(impl_def1_base_phys +
+ 					IMPL_DEF1_MICRO_MMU_CTRL, reg)) {
+ 			dev_err(smmu->dev,
+@@ -3771,6 +3786,7 @@ static void qsmmuv2_resume(struct arm_smmu_device *smmu)
+ 		phys_addr_t impl_def1_base_phys = impl_def1_base - smmu->base +
+ 							smmu->phys_addr;
+ 
++		T713_LOG("SCM io_write reg=0x%x", (u32)reg);
+ 		if (scm_io_write(impl_def1_base_phys +
+ 				IMPL_DEF1_MICRO_MMU_CTRL, reg))
+ 			dev_err(smmu->dev,
+diff --git a/include/linux/t713_trace.h b/include/linux/t713_trace.h
+new file mode 100644
+index 000000000..fb9d52288
+--- /dev/null
++++ b/include/linux/t713_trace.h
+@@ -0,0 +1,25 @@
++/* T713 v36: locate the write that raises SError. Diagnostic only. */
++#ifndef _T713_TRACE_H
++#define _T713_TRACE_H
++#include <linux/atomic.h>
++#include <linux/delay.h>
++#include <linux/printk.h>
++#include <linux/smp.h>
++#include <asm/barrier.h>
++
++extern int t713_armed;
++extern atomic_t t713_cnt;
++
++/* drain writes, unmask SError so it is taken HERE, then log the next step */
++#define T713_LOG(fmt, ...) do {						\
++	if (READ_ONCE(t713_armed) && atomic_read(&t713_cnt) < 3000) {	\
++		dsb(sy);						\
++		asm volatile("msr daifclr, #4");			\
++		isb();							\
++		udelay(20);						\
++		atomic_inc(&t713_cnt);					\
++		pr_err("T713 c%d %s:%d " fmt "\n", raw_smp_processor_id(),	\
++		       __func__, __LINE__, ##__VA_ARGS__);		\
++	}								\
++} while (0)
++#endif
