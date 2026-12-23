@@ -1,0 +1,29 @@
+[HANDOFF v25]
+!!!파일을 받으면 무조건 확인 후 묻지말고 바로 만들기. 이후 handoff새로 만들기. 만약 채팅창에 질문이 있으면 바로 만들지말기.
+상태: v25 소스/DTB 준비. boot.img는 아직 없음(베이스 boot.img 필요). 커널 빌드, 실기기 모두 미검증.
+
+[원인]
+- ramoops 0.87s: pm8004_s5 등록 중 NULL 참조. qpnp_regulator_delay_for_slewing이 vreg->rdev 대입 전에 get_voltage 호출.
+  부팅 전압 1.18V가 DT 범위 밖이면 발생. v24 저장소 DTB(950000 고정)도 같은 경로.
+- 이 ramoops의 DT는 1050000 고정이라 저장소 v24 DTB와 다름. 어느 빌드인지 미확인.
+- boot_logs의 kgsl core_clk -517은 gcc-gfx 노드 없는 이전 빌드(v22 추정) 로그. 이번 실패 원인으로 보지 말 것.
+
+[v25 변경]
+- DTB 4종: pm8004_s5 regulator-max-microvolt = 1180000 (tools/v25_patch.py)
+- patches/0007: rdev가 NULL이면 500us 대기 후 반환. build.sh에 자동 적용 추가
+- 복구: v22 boot.img
+
+[다음]
+- 사용자가 t713_v24_boot.img(또는 마지막으로 플래시한 boot.img)를 올리면: python3 v25_patch.py 입력.img t713_v25_boot.img
+- 확인: adb shell dmesg > dmesg25.txt ; adb shell ls -l /dev/kgsl-3d0 ; adb logcat -d > logcat25.txt
+- adb 안 되면 TWRP에서 /sys/fs/pstore 회수, pm8004 "Bringing" 줄 확인
+
+[남은 과제]
+- GPU 펌웨어 로드, Adreno 블롭(V@251) 호환, 패널 출력, CPR, 300MHz 상한 해제
+- 커널: spi_qsd 에러 처리, mdss_dsi TE gpio_is_valid, mdss_mdp_ctl_destroy IS_ERR, pinctrl pdc_regs
+
+[저장소 (삭제 금지)]
+- 작업: https://github.com/qaz348553-max/android_kernel_smt713-fairphone_sdm632-
+- 참고(3.10): https://github.com/team-infusion-developers/android_kernel_samsung_msm8976
+- 참고(6.18): https://github.com/zhafknight/android_kernel_samsung_msm8976_6.18
+- 원본(3.10 OC): https://github.com/qaz348553-max/android_kernel_samsung_msm8976

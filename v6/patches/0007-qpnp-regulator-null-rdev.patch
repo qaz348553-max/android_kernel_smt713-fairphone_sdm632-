@@ -1,0 +1,17 @@
+diff --git a/drivers/regulator/qpnp-regulator.c b/drivers/regulator/qpnp-regulator.c
+index bd7066583..839ce2dd7 100644
+--- a/drivers/regulator/qpnp-regulator.c
++++ b/drivers/regulator/qpnp-regulator.c
+@@ -855,6 +855,12 @@ static int qpnp_regulator_delay_for_slewing(struct qpnp_regulator *vreg,
+ {
+ 	int current_voltage;
+ 
++	/* T713: regulator_register() applies constraints before rdev is set */
++	if (!vreg->rdev) {
++		udelay(500);
++		return 0;
++	}
++
+ 	/* Delay for voltage slewing if a step rate is specified. */
+ 	if (vreg->slew_rate && vreg->rdesc.ops->get_voltage) {
+ 		current_voltage = vreg->rdesc.ops->get_voltage(vreg->rdev);
