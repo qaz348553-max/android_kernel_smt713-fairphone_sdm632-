@@ -1,0 +1,28 @@
+diff --git a/drivers/cpufreq/qcom-cpufreq.c b/drivers/cpufreq/qcom-cpufreq.c
+index 8a5ad70..6a0386e 100644
+--- a/drivers/cpufreq/qcom-cpufreq.c
++++ b/drivers/cpufreq/qcom-cpufreq.c
+@@ -186,9 +186,9 @@ static int msm_cpufreq_init(struct cpufreq_policy *policy)
+ 
+ static int qcom_cpufreq_dead_cpu(unsigned int cpu)
+ {
+-	/* Fail hotplug until this driver can get CPU clocks */
++	/* No CPU clocks yet: allow hotplug, nothing to (un)prepare */
+ 	if (!hotplug_ready)
+-		return -EINVAL;
++		return 0;
+ 
+ 	clk_unprepare(cpu_clk[cpu]);
+ 	clk_unprepare(l2_clk);
+@@ -199,9 +199,9 @@ static int qcom_cpufreq_up_cpu(unsigned int cpu)
+ {
+ 	int rc;
+ 
+-	/* Fail hotplug until this driver can get CPU clocks */
++	/* No CPU clocks yet: allow hotplug, nothing to (un)prepare */
+ 	if (!hotplug_ready)
+-		return -EINVAL;
++		return 0;
+ 
+ 	rc = clk_prepare(l2_clk);
+ 	if (rc < 0)
